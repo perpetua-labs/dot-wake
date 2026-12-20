@@ -7,6 +7,10 @@
 - PR #1 nicht sperren: eine Sperre blockiert auch den Kommentar des Workflows (HTTP 403, getestet 2026-12-20).
 - Manueller Start: `gh workflow run wake.yml -R perpetua-labs/dot-wake [-f force=true]`.
 
+## Reconciler
+
+`.github/workflows/reconcile.yml` prüft alle 10 Minuten die Label-Regeln der Arbeitsqueue in `perpetua-labs/library` und korrigiert sie (`tools/reconcile.py`, Tests: `python3 -m unittest discover -s tools`). Spezifikation: `docs/work-system.md` in library. Das Log ist öffentlich und enthält nur Issue-Nummern und Label-Namen. Braucht das Secret `LIBRARY_TOKEN` (Einrichtung dort unter "Owner setup"); fehlt es, endet der Lauf grün mit "skip". Bei `STOP` tut er nichts.
+
 ## Not-Aus
 
 Die Datei `STOP` im Repo ist der Schalter. Sie entsteht und verschwindet nur über den Workflow `.github/workflows/kill-switch.yml` (oder per Hand im Web-Editor).

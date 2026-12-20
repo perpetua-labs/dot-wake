@@ -1,0 +1,57 @@
+# Label reconciler for the work queue in perpetua-labs/library (spec: library docs/work-system.md).
+# Runs here because this repository is public: runner minutes are free.
+#
+# Auth: the default GITHUB_TOKEN cannot read the private library. The repository secret
+# LIBRARY_TOKEN (fine-grained PAT, owner perpetua-labs, repo library only, Issues read/write,
+# Metadata read) is used instead. Without it the run logs "skip" and ends green.
+#
+# Logs are public: tools/reconcile.py prints issue numbers and label names only.
+# Not-Aus: while STOP exists in this repository the reconciler does nothing.
+name: reconcile
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Plan only, change no labels"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reconcile
+  cancel-in-progress: false
+
+jobs:
+  reconcile:
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Reconcile library labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          LIBRARY_TOKEN: ${{ secrets.LIBRARY_TOKEN }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          # STOP check first; an unreadable state fails closed.
+          if gh api "repos/$REPO/contents/STOP" >/dev/null 2>err.txt; then
+            echo "stopped: STOP file present, nothing reconciled"; exit 0
+          elif ! grep -q 'HTTP 404' err.txt; then
+            echo "cannot read STOP, not reconciling" >&2; exit 1
+          fi
+          if [ -z "$LIBRARY_TOKEN" ]; then
+            echo "skip: LIBRARY_TOKEN secret not set (see docs/work-system.md in library)"; exit 0
+          fi
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$REPO/contents/tools/reconcile.py?ref=$GITHUB_SHA" > reconcile.py
+          unset GH_TOKEN
+          args=()
+          [ "$DRY_RUN" = "true" ] && args+=(--dry-run)
+          python3 reconcile.py "${args[@]}"
