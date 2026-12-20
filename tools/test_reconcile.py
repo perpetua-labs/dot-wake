@@ -235,9 +235,8 @@ class PlanTests(unittest.TestCase):
             "pilot": {None: "go", "clarify": "go"},
             "money": {None: "clarify", "go": "clarify"},
             "publication": {None: "clarify", "go": "clarify"},
-            # rights on a work item (not the collection issue) counts as none, but an
-            # issue already in clarify (no GO yet) stays there
-            "rights": {None: "go"},
+            # rights on a work item (not the collection issue) counts as none
+            "rights": {None: "go", "clarify": "go"},
         }
         for gate, rules in moved.items():
             for status in [None] + reconcile.STATUS:
@@ -378,13 +377,11 @@ class PlanTests(unittest.TestCase):
 
     def test_rights_gate_on_work_item_is_misuse_and_never_blocks(self):
         # probe P1 (13-audit-4 A4-1): feature work item, gate rights, by the agent account.
-        # 5-audit-3 M2: in clarify (no GO yet) it is not lifted; one comment asks the dot
-        # to fix the field (a rights issue with a wrong title is never lifted to go).
+        # 13-audit-7 A7-3: a misused rights gate behaves like none in every status, also
+        # in clarify (no hold, no gate comment); the VIOLATION note stays.
         text = body(created_by="agent", type_="feature", **{"Owner gate": "rights"})
-        ask = ("comment", reconcile.GATE_COMMENT.format(
-            problem="rights on an issue not titled \"Rights collection\""))
         for labels, expected in ((["go", "feature"], []),
-                                 (["clarify", "feature"], [ask]),
+                                 (["clarify", "feature"], [("remove", "clarify"), ("add", "go")]),
                                  (["feature"], [("add", "go")])):
             actions, notes = self.plan(issue(41, labels, text=text, author="perpetua-git"))
             self.assertEqual(actions, expected, labels)
@@ -405,17 +402,30 @@ class PlanTests(unittest.TestCase):
         text = body(created_by="Marcel", type_="feature")
         actions, _ = self.plan(issue(42, ["clarify", "feature"], text=text, author="perpetua-git"))
         self.assertEqual(actions, [])
+        # without status it goes to clarify once (5-audit-5 M1), never to go
         actions, _ = self.plan(issue(43, ["feature"], text=text, author="perpetua-git"))
-        self.assertEqual(actions, [])
+        self.assertEqual(actions, [("add", "clarify")])
 
     def test_owner_issue_in_clarify_stays(self):
         actions, _ = self.plan(issue(6, ["clarify", "feature"]))
         self.assertEqual(actions, [])
 
-    def test_owner_formatted_without_status_waits(self):
+    def test_owner_formatted_without_status_goes_clarify_once(self):
+        # 5-audit-5 M1: a formatted owner issue without status (the issue form sets no
+        # status label) goes to clarify, so the dot judges it for GO (step 6 b); once in
+        # clarify the reconciler leaves it alone (no second action, no comment)
         actions, notes = self.plan(issue(7, ["feature"]))
-        self.assertEqual(actions, [])
+        self.assertEqual(actions, [("add", "clarify")])
         self.assertTrue(any("GO judgement" in n for n in notes))
+        actions, _ = self.plan(issue(7, ["clarify", "feature"]))
+        self.assertEqual(actions, [])
+        for gate in ("money", "publication", "pilot"):
+            text = body(created_by="Marcel", type_="feature", **{"Owner gate": gate})
+            actions, _ = self.plan(issue(8, ["feature"], text=text))
+            self.assertEqual(actions, [("add", "clarify")], gate)
+        # Marcel's own label is never overridden
+        actions, _ = self.plan(issue(9, ["go", "feature"]))
+        self.assertEqual(actions, [])
 
     def test_two_status_keep_latest(self):
         ev = [labeled("go", "2026-12-20T10:00:00Z"), labeled("blocked", "2026-12-20T11:00:00Z")]
