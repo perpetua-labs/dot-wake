@@ -37,6 +37,8 @@ def issue(number, labels=(), text=None, pr=False, author=OWNER, title=None):
     item = {"number": number, "title": title or "TITLE-%d" % number,
             "labels": [{"name": n} for n in labels],
             "user": {"login": author},
+            # GitHub always returns created_at; a missing one makes the gate time unknown (F16)
+            "created_at": "2026-12-20T00:00:00Z",
             "body": body() if text is None else text}
     if pr:
         item["pull_request"] = {}
@@ -727,6 +729,24 @@ class GateHistoryTests(unittest.TestCase):
         self.assertEqual(reconcile.gate_since(crlf, text, self.CREATED, "money"),
                          "2026-12-20T11:30:00Z")
         self.assertIsNone(reconcile.gate_since([edit("11:30", "other")], text, "", "money"))
+
+    def test_missing_created_at_is_unknown(self):
+        # #6 cold read 13 F16: without a creation time the gate time is unknown (None,
+        # fail closed), never an empty string that every comment time would pass
+        text = self.text("money", 77)
+        for missing in (None, ""):
+            self.assertIsNone(reconcile.gate_since([], text, missing, "money"), missing)
+            lined = [edit("10:30", text)]
+            self.assertIsNone(reconcile.gate_since(lined, text, missing, "money"), missing)
+        plain = body(created_by="agent", type_="bug", **{"Owner gate": "money"})
+        kept = [edit("10:30", plain), edit("11:00", text)]
+        self.assertEqual(reconcile.gate_since(kept, text, None, "money"),
+                         "2026-12-20T10:30:00Z")
+        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
+        self.assertFalse(reconcile.owner_approved_go(
+            text, "money", events, lambda: comments,
+            lambda: reconcile.gate_since([], text, None, "money")))
 
     def test_body_edits_are_read_only_for_an_approval_line(self):
         plain = body(created_by="agent", type_="bug", **{"Owner gate": "money"})

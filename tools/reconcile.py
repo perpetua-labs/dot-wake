@@ -235,7 +235,8 @@ def gate_since(edits, body, created_at, gate):
     - the last recorded change into `gate` (the previous recorded body had another value);
     - else the first recorded edit: the body before it is not recorded, so it may have
       set the gate (fail safe);
-    - else created_at (no body edit).
+    - else created_at (no body edit); a missing created_at gives None (#6 cold read 13
+      F16), never an empty string that every comment time would pass.
     A line-only edit never moves the time (V31, #6 cold read 12 B1): an edit whose text
     differs from the previous recorded text only by `Owner approval` lines, or a first
     recorded edit that holds such a line (the dot writes the line in a body write of its
@@ -250,7 +251,7 @@ def gate_since(edits, body, created_at, gate):
     texts = [_lf(e["diff"]) for e in ordered]
     if texts and texts[-1] != _lf(body):
         return None
-    since, prev = created_at or "", None
+    since, prev = created_at or None, None
     for i, (edit, text) in enumerate(zip(ordered, texts)):
         value = _gate_of(text)
         if i == 0:
