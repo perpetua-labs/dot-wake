@@ -120,6 +120,12 @@ class PlanTests(unittest.TestCase):
         actions, _ = self.plan(issue(8, ["go", "blocked", "feature"]), ev)
         self.assertEqual(actions, [("remove", "go")])
 
+    def test_agent_go_plus_newer_clarify_no_churn(self):
+        ev = [labeled("go", "2026-12-20T10:00:00Z"), labeled("clarify", "2026-12-20T11:00:00Z")]
+        text = body(created_by="agent")
+        actions, _ = self.plan(issue(15, ["go", "clarify", "feature"], text=text), ev)
+        self.assertEqual(actions, [("remove", "clarify")])
+
     def test_two_status_unknown_order_reported_not_fixed(self):
         actions, notes = self.plan(issue(9, ["go", "done", "feature"]), [])
         self.assertEqual(actions, [])

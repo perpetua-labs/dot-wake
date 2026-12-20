@@ -135,27 +135,32 @@ def plan_issue(issue, events_fn):
 
     agent = created_by_agent(sections)
 
-    # status: exactly one
+    # status: exactly one; compute the target, then diff against the labels
+    current = status[0] if len(status) == 1 else None
+    resolved = True
     if len(status) > 1:
-        keep = latest_labeled(events_fn(), status)
-        if keep is None:
+        current = latest_labeled(events_fn(), status)
+        if current is None:
+            resolved = False
             notes.append("VIOLATION several status labels, latest unknown: " + ",".join(status))
         else:
-            for name in status:
-                if name != keep:
-                    actions.append(("remove", name))
-            notes.append("several status labels, kept latest: " + keep)
-            status = [keep]
-    if not status:
-        if agent:
-            actions.append(("add", "go"))
-            notes.append("agent issue without status -> go")
-        else:
-            notes.append("formatted, waits for GO judgement (no status)")
-    elif status == ["clarify"] and agent and not owner_gated(sections):
-        actions.append(("remove", "clarify"))
-        actions.append(("add", "go"))
-        notes.append("agent issue in clarify -> go")
+            notes.append("several status labels, latest: " + current)
+    if resolved:
+        target = current
+        if current is None:
+            if agent:
+                target = "go"
+                notes.append("agent issue without status -> go")
+            else:
+                notes.append("formatted, waits for GO judgement (no status)")
+        elif current == "clarify" and agent and not owner_gated(sections):
+            target = "go"
+            notes.append("agent issue in clarify -> go")
+        for name in status:
+            if name != target:
+                actions.append(("remove", name))
+        if target and target not in status:
+            actions.append(("add", target))
 
     # type: exactly one, taken from the form field when missing
     field_type = field_choice(sections, "Type", TYPES)
