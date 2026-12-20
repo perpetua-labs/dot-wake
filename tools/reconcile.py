@@ -127,8 +127,9 @@ def is_agent_issue(issue, sections):
 
 
 # Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
-# verified), so a pilot issue may be built. money, publication and rights wait for
-# Marcel. An invalid or empty value is reported and handled like money (fail-safe:
+# verified), so a pilot issue may be built. money and publication wait for Marcel.
+# rights waits only on the rights collection issue, never on a work item.
+# An invalid or empty value is reported and handled like money (fail-safe:
 # never lifted to go); an agent issue gets one GATE_COMMENT so the dot fixes it.
 # rights holds only the single rights collection issue, recognised by its fixed
 # title RIGHTS_TITLE (case and outer spaces ignored). On any other issue rights is
