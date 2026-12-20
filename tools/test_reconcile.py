@@ -36,13 +36,21 @@ def issue(number, labels=(), text=None, pr=False):
 
 
 class FakeApi:
-    def __init__(self, issues, events=None):
-        self.issues = issues
+    def __init__(self, issues=(), events=None, roots=None, fail_remove=()):
+        self.issues = list(issues)
         self.ev = events or {}
+        self.roots = roots or {}  # repo -> list of names, or an exception to raise
+        self.fail_remove = set(fail_remove)
         self.calls = []
 
     def open_issues(self):
         return self.issues
+
+    def root_names(self, repo):
+        value = self.roots.get(repo, ["README.md"])
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     def events(self, number):
         self.calls.append(("events", number))
@@ -52,6 +60,8 @@ class FakeApi:
         self.calls.append(("add", number, tuple(names)))
 
     def remove_label(self, number, name):
+        if number in self.fail_remove:
+            raise reconcile.ApiError("HTTP 500 on DELETE x", 500)
         self.calls.append(("remove", number, name))
 
     def comment(self, number, text):
@@ -105,6 +115,47 @@ class PlanTests(unittest.TestCase):
         text = body(created_by="agent", type_="bug", **{"Owner gate": "money"})
         actions, _ = self.plan(issue(14, ["clarify", "bug"], text=text))
         self.assertEqual(actions, [])
+
+    def test_agent_issue_without_status_at_waiting_gate_goes_clarify(self):
+        for gate in ("money", "publication", "Money "):
+            text = body(created_by="agent", type_="chore", **{"Owner gate": gate})
+            actions, _ = self.plan(issue(16, ["chore"], text=text))
+            self.assertEqual(actions, [("add", "clarify")], gate)
+
+    def test_agent_issue_in_clarify_at_publication_gate_stays(self):
+        text = body(created_by="agent", type_="bug", **{"Owner gate": "publication"})
+        actions, _ = self.plan(issue(17, ["clarify", "bug"], text=text))
+        self.assertEqual(actions, [])
+
+    def test_agent_issue_at_pilot_gate_may_be_built(self):
+        # pilot is accepted after the build (done -> verified, core AGENTS.md A6 b)
+        text = body(created_by="agent", type_="feature", **{"Owner gate": "pilot"})
+        actions, _ = self.plan(issue(18, ["feature"], text=text))
+        self.assertEqual(actions, [("add", "go")])
+        actions, _ = self.plan(issue(19, ["clarify", "feature"], text=text))
+        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
+
+    def test_pilot_in_done_is_never_advanced(self):
+        text = body(created_by="agent", type_="feature", **{"Owner gate": "pilot"})
+        actions, _ = self.plan(issue(20, ["done", "feature"], text=text))
+        self.assertEqual(actions, [])
+
+    def test_agent_issue_with_invalid_gate_is_not_moved(self):
+        for gate in ("", "_No response_", "maybe"):
+            text = body(created_by="agent", type_="chore", **{"Owner gate": gate})
+            actions, notes = self.plan(issue(21, ["chore"], text=text))
+            self.assertEqual(actions, [], gate)
+            self.assertTrue(any(n.startswith("VIOLATION") for n in notes))
+            actions, _ = self.plan(issue(22, ["clarify", "chore"], text=text))
+            self.assertEqual(actions, [], gate)
+
+    def test_reconciler_never_sets_done_verified_or_archived(self):
+        for gate in ("none", "pilot", "money", "publication"):
+            for status in ([], ["clarify"], ["go"], ["blocked"], ["done"]):
+                text = body(created_by="agent", type_="bug", **{"Owner gate": gate})
+                actions, _ = self.plan(issue(23, status + ["bug"], text=text))
+                added = {a[1] for a in actions if a[0] == "add"}
+                self.assertFalse(added & {"done", "verified", "archived"}, (gate, status))
 
     def test_owner_issue_in_clarify_stays(self):
         actions, _ = self.plan(issue(6, ["clarify", "feature"]))
@@ -186,10 +237,106 @@ class RunTests(unittest.TestCase):
     def test_missing_token_skips(self):
         old = os.environ.pop("LIBRARY_TOKEN", None)
         try:
-            self.assertEqual(reconcile.main([]), 0)
+            self.assertEqual(reconcile.main([], out=lambda s: None), 0)
         finally:
             if old is not None:
                 os.environ["LIBRARY_TOKEN"] = old
+
+    def test_error_on_one_issue_does_not_stop_the_others(self):
+        agent = body(created_by="agent", type_="bug")
+        api = FakeApi([issue(1, ["clarify", "bug"], text=agent),
+                       issue(2, ["clarify", "bug"], text=agent)], fail_remove={1})
+        lines = []
+        violations, errors = reconcile.run(api, out=lines.append)
+        self.assertEqual(errors, 1)
+        self.assertIn(("remove", 2, "clarify"), api.calls)
+        self.assertIn(("add", 2, ("go",)), api.calls)
+        self.assertTrue(any(line.startswith("#1 error: HTTP 500") for line in lines))
+        self.assertIn("errors=1", lines[-1])
+
+    def test_main_red_after_errors_but_all_issues_tried(self):
+        agent = body(created_by="agent", type_="bug")
+        api = FakeApi([issue(1, ["clarify", "bug"], text=agent),
+                       issue(2, ["clarify", "bug"], text=agent)], fail_remove={1})
+        code = reconcile.main([], out=lambda s: None, make_api=lambda repo: (api, api))
+        self.assertEqual(code, 1)
+        self.assertIn(("add", 2, ("go",)), api.calls)
+
+
+class StopTests(unittest.TestCase):
+    AGENT = staticmethod(lambda: [issue(4, ["chore"], text=body(created_by="agent", type_="chore"))])
+
+    def main(self, roots):
+        api = FakeApi(self.AGENT(), roots=roots)
+        lines = []
+        code = reconcile.main([], out=lines.append, make_api=lambda repo: (api, api))
+        return code, lines, api
+
+    def test_no_stop_anywhere_reconciles(self):
+        code, lines, api = self.main({})
+        self.assertEqual(code, 0)
+        self.assertIn(("add", 4, ("go",)), api.calls)
+
+    def test_stop_in_dot_wake_does_nothing(self):
+        code, lines, api = self.main({"perpetua-labs/dot-wake": ["README.md", "STOP"]})
+        self.assertEqual((code, api.calls), (0, []))
+        self.assertIn("stopped: STOP file present in perpetua-labs/dot-wake", lines[0])
+
+    def test_stop_in_state_does_nothing(self):
+        code, lines, api = self.main({"perpetua-labs/state": ["STOP", "README.md"]})
+        self.assertEqual((code, api.calls), (0, []))
+        self.assertIn("stopped: STOP file present in perpetua-labs/state", lines[0])
+
+    def test_state_unreadable_means_cannot_verify(self):
+        err = reconcile.ApiError("HTTP 404 on GET repos/perpetua-labs/state/contents", 404)
+        code, lines, api = self.main({"perpetua-labs/state": err})
+        self.assertEqual((code, api.calls), (0, []))
+        self.assertIn("skip: cannot verify STOP in perpetua-labs/state", lines[0])
+
+    def test_dot_wake_network_error_means_cannot_verify(self):
+        code, lines, api = self.main({"perpetua-labs/dot-wake": OSError("timed out")})
+        self.assertEqual(api.calls, [])
+        self.assertIn("cannot verify STOP in perpetua-labs/dot-wake", lines[0])
+
+
+class HttpApiTests(unittest.TestCase):
+    def test_remove_label_404_is_success(self):
+        api = reconcile.HttpApi("o/r", "t")
+
+        def fake_call(method, path, payload=None):
+            raise reconcile.ApiError("HTTP 404 on DELETE x", 404)
+        api._call = fake_call
+        api.remove_label(1, "go")  # no exception
+
+    def test_remove_label_other_error_raises(self):
+        api = reconcile.HttpApi("o/r", "t")
+
+        def fake_call(method, path, payload=None):
+            raise reconcile.ApiError("HTTP 500 on DELETE x", 500)
+        api._call = fake_call
+        with self.assertRaises(reconcile.ApiError):
+            api.remove_label(1, "go")
+
+    def test_network_error_becomes_api_error_without_content(self):
+        import urllib.error
+        import urllib.request
+        orig = urllib.request.urlopen
+
+        def boom(*a, **k):
+            raise urllib.error.URLError("secret-host")
+        urllib.request.urlopen = boom
+        try:
+            with self.assertRaises(reconcile.ApiError) as ctx:
+                reconcile.HttpApi("o/r", "t").open_issues()
+        finally:
+            urllib.request.urlopen = orig
+        self.assertNotIn("secret-host", str(ctx.exception))
+
+    def test_root_names_rejects_file_answer(self):
+        api = reconcile.HttpApi("o/r", "t")
+        api._call = lambda method, path, payload=None: ({"name": "x"}, "")
+        with self.assertRaises(reconcile.ApiError):
+            api.root_names("o/state")
 
 
 if __name__ == "__main__":

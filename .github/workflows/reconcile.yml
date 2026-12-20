@@ -2,11 +2,16 @@
 # Runs here because this repository is public: runner minutes are free.
 #
 # Auth: the default GITHUB_TOKEN cannot read the private library. The repository secret
-# LIBRARY_TOKEN (fine-grained PAT, owner perpetua-labs, repo library only, Issues read/write,
-# Metadata read) is used instead. Without it the run logs "skip" and ends green.
+# LIBRARY_TOKEN (fine-grained PAT, owner perpetua-labs, repos library + state; library
+# Issues read/write, state Contents read, Metadata read) is used instead. Without it the
+# run logs "skip" and ends green.
 #
 # Logs are public: tools/reconcile.py prints issue numbers and label names only.
-# Not-Aus: while STOP exists in this repository the reconciler does nothing.
+# Not-Aus: while STOP exists on main of dot-wake or state the reconciler does nothing;
+# if state cannot be read it logs "cannot verify STOP" and does nothing either.
+#
+# Trigger: the dot dispatches this workflow at the start of every run (library
+# docs/work-system.md); the schedule is only a fallback (GitHub may delay or skip it).
 name: reconcile
 
 on:
@@ -38,16 +43,12 @@ jobs:
           REPO: ${{ github.repository }}
           LIBRARY_TOKEN: ${{ secrets.LIBRARY_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
+          # STOP check (dot-wake and state) runs in reconcile.py before any write.
+          DOT_WAKE_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # STOP check first; an unreadable state fails closed.
-          if gh api "repos/$REPO/contents/STOP" >/dev/null 2>err.txt; then
-            echo "stopped: STOP file present, nothing reconciled"; exit 0
-          elif ! grep -q 'HTTP 404' err.txt; then
-            echo "cannot read STOP, not reconciling" >&2; exit 1
-          fi
           if [ -z "$LIBRARY_TOKEN" ]; then
-            echo "skip: LIBRARY_TOKEN secret not set (see docs/work-system.md in library)"; exit 0
+            echo "skip: LIBRARY_TOKEN secret not set (see docs/owner-setup.md in library)"; exit 0
           fi
           gh api -H "Accept: application/vnd.github.raw" \
             "repos/$REPO/contents/tools/reconcile.py?ref=$GITHUB_SHA" > reconcile.py

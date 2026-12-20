@@ -9,7 +9,7 @@
 
 ## Reconciler
 
-`.github/workflows/reconcile.yml` prüft alle 10 Minuten die Label-Regeln der Arbeitsqueue in `perpetua-labs/library` und korrigiert sie (`tools/reconcile.py`, Tests: `python3 -m unittest discover -s tools`). Spezifikation: `docs/work-system.md` in library. Das Log ist öffentlich und enthält nur Issue-Nummern und Label-Namen. Braucht das Secret `LIBRARY_TOKEN` (Einrichtung dort unter "Owner setup"); fehlt es, endet der Lauf grün mit "skip". Bei `STOP` tut er nichts.
+`.github/workflows/reconcile.yml` prüft die Label-Regeln der Arbeitsqueue in `perpetua-labs/library` und korrigiert sie (`tools/reconcile.py`, Tests: `python3 -m unittest discover -s tools`). Auslöser: der Dot startet den Workflow zu Beginn jedes Laufs per `workflow_dispatch`; der 10-Minuten-Zeitplan ist nur Rückfall, weil GitHub geplante Läufe verzögern oder auslassen kann. Spezifikation: `docs/work-system.md` in library. Das Log ist öffentlich und enthält nur Issue-Nummern und Label-Namen. Braucht das Secret `LIBRARY_TOKEN` (Einrichtung: `docs/owner-setup.md` in library); fehlt es, endet der Lauf grün mit "skip". Bei `STOP` in diesem Repo oder in `perpetua-labs/state` tut er nichts; kann er `state` nicht lesen, meldet er "cannot verify STOP" und tut ebenfalls nichts. Ein Fehler bei einem Issue bricht den Lauf nicht ab; die übrigen Issues laufen weiter, der Lauf endet dann rot.
 
 ## Not-Aus
 

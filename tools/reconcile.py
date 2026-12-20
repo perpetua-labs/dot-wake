@@ -7,6 +7,10 @@ on open issues and fixes what it can. Standard library only.
 The logs of this repository are public: output contains issue numbers, label
 names and counts only, never titles, bodies or comments.
 
+Before any write it checks STOP on main of perpetua-labs/dot-wake and
+perpetua-labs/state; when either has STOP or cannot be read, it does nothing.
+An error on one issue is logged and the run continues; the exit code is 1 then.
+
 Usage:
   reconcile.py [--dry-run] [--gh] [--repo OWNER/NAME]
     --dry-run  plan only, write nothing
@@ -27,7 +31,7 @@ TYPES = ["bug", "feature", "optimization", "chore", "question"]
 PRIORITIES = ["critical", "high"]
 
 # Section headings that make an issue "formatted" (issue form library
-# .github/ISSUE_TEMPLATE/item.yml). Parent and Model tier are optional.
+# .github/ISSUE_TEMPLATE/item.yml). Parent, Model tier, ui and clarify_owner are optional.
 REQUIRED_SECTIONS = [
     "Requirement (verbatim)",
     "Success Criteria (= DoD)",
@@ -85,9 +89,17 @@ def created_by_agent(sections):
     return sections.get("Created by", "").strip().lower().startswith("agent")
 
 
-def owner_gated(sections):
-    """Money and publication gates may legitimately wait in clarify for Marcel."""
-    return sections.get("Owner gate", "").strip().lower() in ("money", "publication")
+# Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
+# verified), so a pilot issue may be built; money and publication wait for Marcel
+# before any work starts. An unknown value counts as gated (fail safe).
+GATES_BUILDABLE = ("none", "pilot")
+GATES_WAITING = ("money", "publication")
+
+
+def owner_gate(sections):
+    """Normalized Owner gate field: one of the four values, or None when invalid."""
+    value = sections.get("Owner gate", "").strip().lower()
+    return value if value in GATES_BUILDABLE + GATES_WAITING else None
 
 
 def field_choice(sections, name, allowed):
@@ -147,13 +159,19 @@ def plan_issue(issue, events_fn):
             notes.append("several status labels, latest: " + current)
     if resolved:
         target = current
+        gate = owner_gate(sections)
+        if agent and gate is None:
+            notes.append("VIOLATION agent issue with invalid Owner gate, status not moved")
         if current is None:
-            if agent:
+            if agent and gate in GATES_BUILDABLE:
                 target = "go"
                 notes.append("agent issue without status -> go")
-            else:
+            elif agent and gate in GATES_WAITING:
+                target = "clarify"
+                notes.append("agent issue at %s gate without status -> clarify" % gate)
+            elif not agent:
                 notes.append("formatted, waits for GO judgement (no status)")
-        elif current == "clarify" and agent and not owner_gated(sections):
+        elif current == "clarify" and agent and gate in GATES_BUILDABLE:
             target = "go"
             notes.append("agent issue in clarify -> go")
         for name in status:
@@ -199,7 +217,9 @@ def plan_issue(issue, events_fn):
 
 
 class ApiError(Exception):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class HttpApi:
@@ -221,7 +241,11 @@ class HttpApi:
                 body = resp.read()
                 link = resp.headers.get("Link", "")
         except urllib.error.HTTPError as exc:
-            raise ApiError("HTTP %s on %s %s" % (exc.code, method, path.split("?")[0])) from None
+            raise ApiError("HTTP %s on %s %s" % (exc.code, method, path.split("?")[0]),
+                           exc.code) from None
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            # network error or timeout; the type name only, no request content
+            raise ApiError("%s on %s %s" % (type(exc).__name__, method, path.split("?")[0])) from None
         return (json.loads(body) if body else None), link
 
     def _paged(self, path):
@@ -239,11 +263,22 @@ class HttpApi:
     def events(self, number):
         return self._paged("repos/%s/issues/%d/events?per_page=100" % (self.repo, number))
 
+    def root_names(self, repo):
+        """File names in the root of main of repo (proves Contents read access)."""
+        page, _ = self._call("GET", "repos/%s/contents?ref=main" % repo)
+        if not isinstance(page, list):
+            raise ApiError("unexpected contents answer for " + repo)
+        return [entry.get("name") for entry in page]
+
     def add_labels(self, number, names):
         self._call("POST", "repos/%s/issues/%d/labels" % (self.repo, number), {"labels": names})
 
     def remove_label(self, number, name):
-        self._call("DELETE", "repos/%s/issues/%d/labels/%s" % (self.repo, number, name))
+        try:
+            self._call("DELETE", "repos/%s/issues/%d/labels/%s" % (self.repo, number, name))
+        except ApiError as exc:
+            if exc.status != 404:  # 404: label already gone, the goal is reached
+                raise
 
     def comment(self, number, text):
         self._call("POST", "repos/%s/issues/%d/comments" % (self.repo, number), {"body": text})
@@ -275,6 +310,12 @@ class GhApi(HttpApi):
         self._gh(["-X", "POST", "--input", "-", "repos/%s/issues/%d/labels" % (self.repo, number)],
                  {"labels": names})
 
+    def root_names(self, repo):
+        page = self._gh(["repos/%s/contents?ref=main" % repo])
+        if not isinstance(page, list):
+            raise ApiError("unexpected contents answer for " + repo)
+        return [entry.get("name") for entry in page]
+
     def remove_label(self, number, name):
         self._gh(["-X", "DELETE", "repos/%s/issues/%d/labels/%s" % (self.repo, number, name)])
 
@@ -286,33 +327,53 @@ class GhApi(HttpApi):
 # ---------------------------------------------------------------- run
 
 
-def run(api, dry_run=False, out=print):
-    """Reconcile all open issues. Returns the number of reported violations."""
-    issues = [i for i in api.open_issues() if "pull_request" not in i]
-    changed = violations = 0
-    for issue in sorted(issues, key=lambda i: i["number"]):
-        number = issue["number"]
-        cache = {}
+# Not-Aus (core AGENTS.md A1): STOP on main of either repository stops the reconciler.
+STOP_REPOS = ("perpetua-labs/dot-wake", "perpetua-labs/state")
+ERRORS = (ApiError, ValueError, OSError)
 
-        def events_fn(n=number, c=cache):
-            if "ev" not in c:
-                c["ev"] = api.events(n)
-            return c["ev"]
 
-        actions, notes = plan_issue(issue, events_fn)
-        for note in notes:
-            out("#%d %s" % (number, note))
-            if note.startswith("VIOLATION"):
-                violations += 1
-        if not actions:
-            continue
-        changed += 1
-        adds = [a[1] for a in actions if a[0] == "add"]
-        removes = [a[1] for a in actions if a[0] == "remove"]
-        out("#%d %s add=[%s] remove=[%s]" % (
-            number, "plan" if dry_run else "fix", ",".join(adds), ",".join(removes)))
-        if dry_run:
-            continue
+def stop_check(sources, out=print):
+    """sources: [(repo, api)]. True only when every repo is readable and has no STOP.
+
+    The root listing proves Contents read access, so a missing STOP is never
+    confused with a missing permission (a private repo answers 404 for both).
+    Cannot verify -> False: the reconciler then does nothing.
+    """
+    for repo, api in sources:
+        try:
+            names = api.root_names(repo)
+        except ERRORS as exc:
+            out("skip: cannot verify STOP in %s (%s), nothing reconciled" % (repo, exc))
+            return False
+        if "STOP" in names:
+            out("stopped: STOP file present in %s, nothing reconciled" % repo)
+            return False
+    return True
+
+
+def reconcile_issue(api, issue, dry_run, out):
+    """Plan and apply one issue. Returns (changed 0 or 1, violations)."""
+    number = issue["number"]
+    cache = {}
+
+    def events_fn():
+        if "ev" not in cache:
+            cache["ev"] = api.events(number)
+        return cache["ev"]
+
+    actions, notes = plan_issue(issue, events_fn)
+    violations = 0
+    for note in notes:
+        out("#%d %s" % (number, note))
+        if note.startswith("VIOLATION"):
+            violations += 1
+    if not actions:
+        return 0, violations
+    adds = [a[1] for a in actions if a[0] == "add"]
+    removes = [a[1] for a in actions if a[0] == "remove"]
+    out("#%d %s add=[%s] remove=[%s]" % (
+        number, "plan" if dry_run else "fix", ",".join(adds), ",".join(removes)))
+    if not dry_run:
         for name in removes:
             api.remove_label(number, name)
         if adds:
@@ -320,32 +381,62 @@ def run(api, dry_run=False, out=print):
         for kind, text in actions:
             if kind == "comment":
                 api.comment(number, text)
-    out("summary: open=%d changed=%d violations=%d%s" % (
-        len(issues), changed, violations, " (dry-run)" if dry_run else ""))
-    return violations
+    return 1, violations
 
 
-def main(argv=None):
+def run(api, dry_run=False, out=print):
+    """Reconcile all open issues. Returns (violations, errors).
+
+    An error on one issue is logged and counted; the other issues still run.
+    """
+    issues = [i for i in api.open_issues() if "pull_request" not in i]
+    changed = violations = errors = 0
+    for issue in sorted(issues, key=lambda i: i["number"]):
+        try:
+            c, v = reconcile_issue(api, issue, dry_run, out)
+        except ERRORS as exc:
+            errors += 1
+            out("#%d error: %s" % (issue["number"], exc))
+            continue
+        changed += c
+        violations += v
+    out("summary: open=%d changed=%d violations=%d errors=%d%s" % (
+        len(issues), changed, violations, errors, " (dry-run)" if dry_run else ""))
+    return violations, errors
+
+
+def main(argv=None, out=print, make_api=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", default=os.environ.get("LIBRARY_REPO", "perpetua-labs/library"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--gh", action="store_true")
     args = parser.parse_args(argv)
-    if args.gh:
+    if make_api is not None:  # tests
+        api, stop_api = make_api(args.repo)
+        sources = [(repo, stop_api) for repo in STOP_REPOS]
+    elif args.gh:
         api = GhApi(args.repo)
+        sources = [(repo, api) for repo in STOP_REPOS]
     else:
         token = os.environ.get("LIBRARY_TOKEN", "")
         if not token:
-            print("skip: LIBRARY_TOKEN secret not set (see docs/work-system.md in library)")
+            out("skip: LIBRARY_TOKEN secret not set (see docs/owner-setup.md in library)")
             return 0
         api = HttpApi(args.repo, token)
+        # dot-wake is read with the workflow token, state with LIBRARY_TOKEN
+        # (needs Contents read on state; without it: cannot verify, do nothing).
+        own = HttpApi(STOP_REPOS[0], os.environ.get("DOT_WAKE_TOKEN") or token)
+        sources = [(STOP_REPOS[0], own), (STOP_REPOS[1], api)]
+    if not stop_check(sources, out):
+        return 0
     try:
-        run(api, dry_run=args.dry_run)
-    except ApiError as exc:
-        print("error: %s" % exc)
+        _, errors = run(api, dry_run=args.dry_run, out=out)
+    except ERRORS as exc:
+        out("error: %s" % exc)
         return 1
     # Violations are reported in the log, not fatal: a red run would only add noise.
-    return 0
+    # Write errors are: the run turns red after all issues were tried.
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
