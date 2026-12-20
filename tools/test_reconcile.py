@@ -29,8 +29,8 @@ def body(created_by="Marcel", type_="feature", priority="normal", **extra):
     return "\n\n".join("### %s\n\n%s" % (k, extra.get(k, v)) for k, v in fields)
 
 
-def issue(number, labels=(), text=None, pr=False, author="Marcel-Bich"):
-    item = {"number": number, "title": "TITLE-%d" % number,
+def issue(number, labels=(), text=None, pr=False, author="Marcel-Bich", title=None):
+    item = {"number": number, "title": title or "TITLE-%d" % number,
             "labels": [{"name": n} for n in labels],
             "user": {"login": author},
             "body": body() if text is None else text}
@@ -207,7 +207,8 @@ class PlanTests(unittest.TestCase):
             "pilot": {None: "go", "clarify": "go"},
             "money": {None: "clarify", "go": "clarify"},
             "publication": {None: "clarify", "go": "clarify"},
-            "rights": {None: "clarify", "go": "clarify"},
+            # rights on a work item (not the collection issue) counts as none
+            "rights": {None: "go", "clarify": "go"},
         }
         for gate, rules in moved.items():
             for status in [None] + reconcile.STATUS:
@@ -328,23 +329,42 @@ class PlanTests(unittest.TestCase):
     def test_rights_collection_issue_stays_in_clarify(self):
         # only Marcel resolves the rights collection issue; agents never lift it to go
         text = body(created_by="agent", type_="chore", **{"Owner gate": "rights"})
-        for labels, expected in ((["chore"], [("add", "clarify")]),
-                                 (["clarify", "chore"], []),
-                                 (["go", "chore"], [("remove", "go"), ("add", "clarify")])):
-            actions, notes = self.plan(issue(40, labels, text=text))
-            self.assertEqual(actions, expected, labels)
-            self.assertFalse(any(n.startswith("VIOLATION") for n in notes), labels)
+        for title in ("Rights collection", " rights COLLECTION "):
+            for labels, expected in ((["chore"], [("add", "clarify")]),
+                                     (["clarify", "chore"], []),
+                                     (["go", "chore"], [("remove", "go"), ("add", "clarify")])):
+                actions, notes = self.plan(issue(40, labels, text=text, author="perpetua-git",
+                                                 title=title))
+                self.assertEqual(actions, expected, (title, labels))
+                self.assertFalse(any(n.startswith("VIOLATION") for n in notes), labels)
 
-    def test_rights_issue_go_by_owner_stays(self):
+    def test_rights_collection_issue_go_by_owner_stays(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "Marcel-Bich")]
-        actions, _ = self.plan_go_at_gate(ev, [], gate="rights")
+        text = body(created_by="agent", type_="chore", **{"Owner gate": "rights"})
+        actions, _ = reconcile.plan_issue(
+            issue(32, ["go", "chore"], text=text, author="perpetua-git",
+                  title="Rights collection"), lambda: ev, lambda: [])
         self.assertEqual(actions, [])
 
-    def test_rights_gate_does_not_block_work_items(self):
-        # a work item (gate none) in clarify is built, whatever other rights issues say
-        text = body(created_by="agent", type_="feature", **{"Owner gate": "none"})
-        actions, _ = self.plan(issue(41, ["clarify", "feature"], text=text))
-        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
+    def test_rights_gate_on_work_item_is_misuse_and_never_blocks(self):
+        # probe P1 (13-audit-4 A4-1): feature work item, gate rights, by the agent account
+        text = body(created_by="agent", type_="feature", **{"Owner gate": "rights"})
+        for labels, expected in ((["go", "feature"], []),
+                                 (["clarify", "feature"], [("remove", "clarify"), ("add", "go")]),
+                                 (["feature"], [("add", "go")])):
+            actions, notes = self.plan(issue(41, labels, text=text, author="perpetua-git"))
+            self.assertEqual(actions, expected, labels)
+            self.assertIn("VIOLATION Owner gate rights on a work item, handled like none", notes)
+
+    def test_approval_line_with_crlf_keeps_go(self):
+        # body saved with Windows line endings (13-audit-4 A4-3)
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=78)]
+        text = self.with_approval(78).replace("\n", "\r\n")
+        self.assertTrue(reconcile.is_formatted(reconcile.parse_sections(text)))
+        actions, notes = self.plan_go_at_gate(ev, co, text=text)
+        self.assertEqual(actions, [])
+        self.assertTrue(any("approved by owner" in n for n in notes))
 
     def test_owner_field_issue_from_agent_account_is_not_lifted(self):
         # the agent account opened it for Marcel: gate none is no gate, so it needs his GO
@@ -604,11 +624,14 @@ class CommentTests(unittest.TestCase):
 
 class FixtureSyncTests(unittest.TestCase):
     """Fixtures equal what the library generators produce (drift check). They need a
-    library checkout (PERPETUA_LIBRARY or ../library) and are skipped without one."""
+    library checkout (PERPETUA_LIBRARY or ../library) and are skipped without one,
+    unless PERPETUA_LIBRARY_REQUIRED is set (tests.yml on main): then they fail."""
 
     def library(self, *parts):
         path = os.path.join(LIBRARY_DIR, *parts)
         if not os.path.isfile(path):
+            if os.environ.get("PERPETUA_LIBRARY_REQUIRED"):  # CI on main: no silent skip
+                self.fail("no library checkout at %s" % LIBRARY_DIR)
             self.skipTest("no library checkout at %s (set PERPETUA_LIBRARY)" % LIBRARY_DIR)
         return path
 

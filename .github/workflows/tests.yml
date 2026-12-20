@@ -1,0 +1,46 @@
+# Unit tests of tools/ (reconcile.py) on every push and pull request.
+# Public repository: runner minutes are free. The workflow token is read-only.
+#
+# Fixture drift (FixtureSyncTests) needs a checkout of the private library. Only on a
+# push to main, and only when the secret LIBRARY_TOKEN is set, library is checked out
+# with it (Contents read, docs/owner-setup.md in library; persist-credentials false,
+# so later steps never see it) and the drift tests must run (no skip). Pull requests
+# and other branches get no secret: there the drift tests are skipped (known gap,
+# local runs with a sibling ../library checkout cover it).
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      DRIFT: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && secrets.LIBRARY_TOKEN != '' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: dot-wake
+          persist-credentials: false
+      - name: Checkout library (drift check, main only)
+        if: env.DRIFT == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: perpetua-labs/library
+          path: library
+          token: ${{ secrets.LIBRARY_TOKEN }}
+          persist-credentials: false
+      - name: Run tests
+        working-directory: dot-wake
+        run: |
+          if [ "$DRIFT" = "true" ]; then export PERPETUA_LIBRARY_REQUIRED=1; fi
+          python3 -m unittest discover -s tools -v

@@ -68,7 +68,7 @@ def parse_sections(body):
     sections = {}
     current = None
     lines = []
-    for line in (body or "").splitlines():
+    for line in _lf(body).splitlines():
         m = HEADING.match(line)
         if m:
             if current is not None:
@@ -115,10 +115,15 @@ def is_agent_issue(issue, sections):
 
 # Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
 # verified), so a pilot issue may be built. money, publication and rights wait for
-# Marcel; rights is set only on the single rights collection issue, never on a work
-# item. An invalid value is reported and handled like money.
+# Marcel. An invalid value is reported and handled like money.
+# rights holds only the single rights collection issue, recognised by its fixed
+# title RIGHTS_TITLE (case and outer spaces ignored). On any other issue rights is
+# a misuse: reported (VIOLATION) and handled like none, so no work item is held
+# (A6: "Nothing is blocked"). The form field clarify_owner is informational only:
+# the reconciler ignores it; the only waits are the Owner gate values (Q11).
 GATES_BUILDABLE = ("none", "pilot")
 GATES_WAITING = ("money", "publication", "rights")
+RIGHTS_TITLE = "Rights collection"
 APPROVAL_LINE = re.compile(r"^Owner approval:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
 COMMENT_ID = re.compile(r"#issuecomment-(\d+)$")
 
@@ -127,6 +132,15 @@ def owner_gate(sections):
     """Normalized Owner gate field: one of the values, or None when invalid."""
     value = sections.get("Owner gate", "").strip().lower()
     return value if value in GATES_BUILDABLE + GATES_WAITING else None
+
+
+def is_rights_collection(issue):
+    return (issue.get("title") or "").strip().lower() == RIGHTS_TITLE.lower()
+
+
+def _lf(text):
+    """Normalize CRLF and CR line endings (bodies edited on Windows or via the API)."""
+    return (text or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
 def owner_approved_go(body, events, comments_fn, owners=OWNER_LOGINS):
@@ -144,7 +158,7 @@ def owner_approved_go(body, events, comments_fn, owners=OWNER_LOGINS):
     if is_owner((last.get("actor") or {}).get("login"), owners):
         return True
     ids = set()
-    for url in APPROVAL_LINE.findall(body or ""):
+    for url in APPROVAL_LINE.findall(_lf(body)):
         m = COMMENT_ID.search(url)
         if m:
             ids.add(m.group(1))
@@ -218,7 +232,10 @@ def plan_issue(issue, events_fn, comments_fn=lambda: []):
     if resolved:
         target = current
         gate = owner_gate(sections)
-        waiting = gate not in GATES_BUILDABLE  # money, publication or invalid
+        if gate == "rights" and not is_rights_collection(issue):
+            notes.append("VIOLATION Owner gate rights on a work item, handled like none")
+            gate = "none"
+        waiting = gate not in GATES_BUILDABLE  # money, publication, rights or invalid
         label = gate or "invalid"
         if gated and gate is None:
             notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
