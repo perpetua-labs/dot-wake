@@ -2,8 +2,8 @@
 Public wake channel for perpetua-labs-dot. No project memory, no project content.
 
 - Every new comment on PR #1 wakes the dot (the workflow records each one as a wake); the usual comment is `wake`. The comment is only a signal; content runs through credo.
-- `.github/workflows/wake.yml` is scheduled every 10 minutes (GitHub runs schedules best effort, often less often) and wakes only if the last wake was at least 30 minutes ago. Every wake, including one from the credo bridge, is recorded in `state/last-wake.json` with time, source and counter; these commits also keep the repo active. Manual wakes (bridge, mailbox, comment) work at any time.
-- Public so that the runner minutes cost nothing. Issues, wiki and projects are off. If the repo becomes private again, only the hourly schedule remains (minute 17, about 720 of the 2,000 free minutes per month).
+- `.github/workflows/wake.yml` is scheduled every 10 minutes (GitHub runs schedules best effort, often less often) and wakes only if the last wake was at least 30 minutes ago. Every wake, including one from the credo bridge, is recorded in `state/last-wake.json` with time, source and counter; these commits may also keep the repo active (not measured). Manual wakes (bridge, mailbox, comment) work at any time.
+- Public so that the runner minutes cost nothing. Issues, wiki and projects are off. If the repo becomes private again, only the hourly schedule would remain (minute 17, about 720 of the 2,000 free minutes per month); this branch is untested.
 - Do not lock PR #1: a lock also blocks the workflow's comment (HTTP 403, tested 2026-12-20).
 - Manual start: `gh workflow run wake.yml -R perpetua-labs/dot-wake [-f force=true]`.
 
