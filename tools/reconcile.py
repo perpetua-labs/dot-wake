@@ -8,7 +8,8 @@ The logs of this repository are public: output contains issue numbers, label
 names and counts only, never titles, bodies or comments.
 
 Before any write it checks STOP on main of perpetua-labs/dot-wake and
-perpetua-labs/state; when either has STOP or cannot be read, it does nothing.
+perpetua-labs/state; when either has STOP or cannot be read, it does nothing
+(cannot be read: exit code 1, a token permission is missing).
 An error on one issue is logged and the run continues; the exit code is 1 then.
 
 Usage:
@@ -18,6 +19,7 @@ Usage:
 """
 
 import argparse
+import http.client
 import json
 import os
 import re
@@ -91,15 +93,33 @@ def created_by_agent(sections):
 
 # Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
 # verified), so a pilot issue may be built; money and publication wait for Marcel
-# before any work starts. An unknown value counts as gated (fail safe).
+# before any work starts. An invalid value is reported and handled like money.
 GATES_BUILDABLE = ("none", "pilot")
 GATES_WAITING = ("money", "publication")
+OWNER_LOGINS = tuple(o.strip() for o in os.environ.get(
+    "OWNER_LOGINS", "Marcel-Bich").split(",") if o.strip())
 
 
 def owner_gate(sections):
     """Normalized Owner gate field: one of the four values, or None when invalid."""
     value = sections.get("Owner gate", "").strip().lower()
     return value if value in GATES_BUILDABLE + GATES_WAITING else None
+
+
+def owner_approved_go(events, comments_fn, owners=OWNER_LOGINS):
+    """True when `go` on a gated issue goes back to Marcel: he added the newest
+    `go` label himself, or he commented before an agent added it (the agent
+    judged his comment as the approval, A6 a). Comment texts are not read here."""
+    gos = [ev for ev in events
+           if ev.get("event") == "labeled" and (ev.get("label") or {}).get("name") == "go"]
+    if not gos:
+        return False
+    last = max(gos, key=lambda ev: ev.get("created_at", ""))
+    if (last.get("actor") or {}).get("login") in owners:
+        return True
+    when = last.get("created_at", "")
+    return any((c.get("user") or {}).get("login") in owners and c.get("created_at", "") <= when
+               for c in comments_fn())
 
 
 def field_choice(sections, name, allowed):
@@ -122,12 +142,13 @@ def latest_labeled(events, candidates):
     return best[1] if best else None
 
 
-def plan_issue(issue, events_fn):
+def plan_issue(issue, events_fn, comments_fn=lambda: []):
     """Return (actions, notes) for one issue.
 
     actions: list of ("add"|"remove", label) or ("comment", text)
     notes:   short strings with label names only (safe for public logs)
-    events_fn: callable returning the issue events, only called when needed
+    events_fn, comments_fn: callables returning the issue events / comments,
+    only called when needed
     """
     labels = [lbl["name"] for lbl in issue.get("labels", [])]
     sections = parse_sections(issue.get("body"))
@@ -160,20 +181,29 @@ def plan_issue(issue, events_fn):
     if resolved:
         target = current
         gate = owner_gate(sections)
+        waiting = gate not in GATES_BUILDABLE  # money, publication or invalid
+        label = gate or "invalid"
         if agent and gate is None:
-            notes.append("VIOLATION agent issue with invalid Owner gate, status not moved")
+            notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
         if current is None:
-            if agent and gate in GATES_BUILDABLE:
+            if agent and not waiting:
                 target = "go"
                 notes.append("agent issue without status -> go")
-            elif agent and gate in GATES_WAITING:
+            elif agent:
                 target = "clarify"
-                notes.append("agent issue at %s gate without status -> clarify" % gate)
-            elif not agent:
+                notes.append("agent issue at %s gate without status -> clarify" % label)
+            else:
                 notes.append("formatted, waits for GO judgement (no status)")
-        elif current == "clarify" and agent and gate in GATES_BUILDABLE:
+        elif current == "clarify" and agent and not waiting:
             target = "go"
             notes.append("agent issue in clarify -> go")
+        elif current == "go" and agent and waiting:
+            if owner_approved_go(events_fn(), comments_fn):
+                notes.append("agent issue at %s gate in go, approved by owner" % label)
+            else:
+                target = "clarify"
+                notes.append("agent issue at %s gate in go without owner approval -> clarify"
+                             % label)
         for name in status:
             if name != target:
                 actions.append(("remove", name))
@@ -243,7 +273,7 @@ class HttpApi:
         except urllib.error.HTTPError as exc:
             raise ApiError("HTTP %s on %s %s" % (exc.code, method, path.split("?")[0]),
                            exc.code) from None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             # network error or timeout; the type name only, no request content
             raise ApiError("%s on %s %s" % (type(exc).__name__, method, path.split("?")[0])) from None
         return (json.loads(body) if body else None), link
@@ -262,6 +292,9 @@ class HttpApi:
 
     def events(self, number):
         return self._paged("repos/%s/issues/%d/events?per_page=100" % (self.repo, number))
+
+    def comments(self, number):
+        return self._paged("repos/%s/issues/%d/comments?per_page=100" % (self.repo, number))
 
     def root_names(self, repo):
         """File names in the root of main of repo (proves Contents read access)."""
@@ -329,26 +362,27 @@ class GhApi(HttpApi):
 
 # Not-Aus (core AGENTS.md A1): STOP on main of either repository stops the reconciler.
 STOP_REPOS = ("perpetua-labs/dot-wake", "perpetua-labs/state")
-ERRORS = (ApiError, ValueError, OSError)
+ERRORS = (ApiError, ValueError, OSError, http.client.HTTPException)
 
 
 def stop_check(sources, out=print):
-    """sources: [(repo, api)]. True only when every repo is readable and has no STOP.
+    """sources: [(repo, api)]. Returns "ok", "stop" or "unverified".
 
     The root listing proves Contents read access, so a missing STOP is never
     confused with a missing permission (a private repo answers 404 for both).
-    Cannot verify -> False: the reconciler then does nothing.
+    "stop" and "unverified" both mean: reconcile nothing. "unverified" with a
+    configured token is a setup fault, so main() ends red then.
     """
     for repo, api in sources:
         try:
             names = api.root_names(repo)
         except ERRORS as exc:
-            out("skip: cannot verify STOP in %s (%s), nothing reconciled" % (repo, exc))
-            return False
+            out("error: cannot verify STOP in %s (%s), nothing reconciled" % (repo, exc))
+            return "unverified"
         if "STOP" in names:
             out("stopped: STOP file present in %s, nothing reconciled" % repo)
-            return False
-    return True
+            return "stop"
+    return "ok"
 
 
 def reconcile_issue(api, issue, dry_run, out):
@@ -361,7 +395,12 @@ def reconcile_issue(api, issue, dry_run, out):
             cache["ev"] = api.events(number)
         return cache["ev"]
 
-    actions, notes = plan_issue(issue, events_fn)
+    def comments_fn():
+        if "co" not in cache:
+            cache["co"] = api.comments(number)
+        return cache["co"]
+
+    actions, notes = plan_issue(issue, events_fn, comments_fn)
     violations = 0
     for note in notes:
         out("#%d %s" % (number, note))
@@ -427,8 +466,10 @@ def main(argv=None, out=print, make_api=None):
         # (needs Contents read on state; without it: cannot verify, do nothing).
         own = HttpApi(STOP_REPOS[0], os.environ.get("DOT_WAKE_TOKEN") or token)
         sources = [(STOP_REPOS[0], own), (STOP_REPOS[1], api)]
-    if not stop_check(sources, out):
-        return 0
+    state = stop_check(sources, out)
+    if state != "ok":
+        # STOP is wanted (green); cannot verify with a set token is a setup fault (red)
+        return 1 if state == "unverified" else 0
     try:
         _, errors = run(api, dry_run=args.dry_run, out=out)
     except ERRORS as exc:

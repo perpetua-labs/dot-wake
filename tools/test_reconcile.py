@@ -56,6 +56,10 @@ class FakeApi:
         self.calls.append(("events", number))
         return self.ev.get(number, [])
 
+    def comments(self, number):
+        self.calls.append(("comments", number))
+        return []
+
     def add_labels(self, number, names):
         self.calls.append(("add", number, tuple(names)))
 
@@ -68,8 +72,37 @@ class FakeApi:
         self.calls.append(("comment", number, text))
 
 
-def labeled(name, ts):
-    return {"event": "labeled", "label": {"name": name}, "created_at": ts}
+def labeled(name, ts, actor="perpetua-git"):
+    return {"event": "labeled", "label": {"name": name}, "created_at": ts,
+            "actor": {"login": actor}}
+
+
+def comment(login, ts):
+    return {"user": {"login": login}, "created_at": ts, "body": "secret comment"}
+
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+
+
+def fixture(name):
+    with open(os.path.join(FIXTURES, name), encoding="utf-8") as fh:
+        return fh.read()
+
+
+class WorkflowBodyTests(unittest.TestCase):
+    """Exact bodies of library docs-watch.yml and .github/scripts/merge_audit.py
+    (fixtures generated from those sources): formatted, so their `go` stays."""
+
+    def test_workflow_bodies_are_formatted_and_keep_go(self):
+        cases = [("docs_watch_issue.md", ["go", "chore"]),
+                 ("merge_audit_issue.md", ["go", "bug", "critical"]),
+                 ("merge_audit_direct_issue.md", ["go", "bug", "critical"])]
+        for name, labels in cases:
+            text = fixture(name)
+            self.assertTrue(reconcile.is_formatted(reconcile.parse_sections(text)), name)
+            actions, notes = reconcile.plan_issue(issue(40, labels, text=text), lambda: [])
+            self.assertEqual(actions, [], name)
+            self.assertFalse(any(n.startswith("VIOLATION") for n in notes), name)
 
 
 class ParseTests(unittest.TestCase):
@@ -140,14 +173,16 @@ class PlanTests(unittest.TestCase):
         actions, _ = self.plan(issue(20, ["done", "feature"], text=text))
         self.assertEqual(actions, [])
 
-    def test_agent_issue_with_invalid_gate_is_not_moved(self):
+    def test_agent_issue_with_invalid_gate_is_handled_like_money(self):
         for gate in ("", "_No response_", "maybe"):
             text = body(created_by="agent", type_="chore", **{"Owner gate": gate})
             actions, notes = self.plan(issue(21, ["chore"], text=text))
-            self.assertEqual(actions, [], gate)
+            self.assertEqual(actions, [("add", "clarify")], gate)
             self.assertTrue(any(n.startswith("VIOLATION") for n in notes))
             actions, _ = self.plan(issue(22, ["clarify", "chore"], text=text))
             self.assertEqual(actions, [], gate)
+            actions, _ = self.plan(issue(22, ["go", "chore"], text=text))
+            self.assertEqual(actions, [("remove", "go"), ("add", "clarify")], gate)
 
     def test_reconciler_never_sets_done_verified_or_archived(self):
         for gate in ("none", "pilot", "money", "publication"):
@@ -156,6 +191,68 @@ class PlanTests(unittest.TestCase):
                 actions, _ = self.plan(issue(23, status + ["bug"], text=text))
                 added = {a[1] for a in actions if a[0] == "add"}
                 self.assertFalse(added & {"done", "verified", "archived"}, (gate, status))
+
+    def test_gate_by_status_matrix(self):
+        """Every owner gate x every status (and none) for an agent issue."""
+        moved = {
+            # gate: {current status: target}; unlisted statuses stay unchanged
+            "none": {None: "go", "clarify": "go"},
+            "pilot": {None: "go", "clarify": "go"},
+            "money": {None: "clarify", "go": "clarify"},
+            "publication": {None: "clarify", "go": "clarify"},
+        }
+        for gate, rules in moved.items():
+            for status in [None] + reconcile.STATUS:
+                labels = ([status] if status else []) + ["bug"]
+                text = body(created_by="agent", type_="bug", **{"Owner gate": gate})
+                actions, _ = self.plan(issue(30, labels, text=text))
+                target = rules.get(status, status)
+                expected = []
+                if status and target != status:
+                    expected.append(("remove", status))
+                if target != status:
+                    expected.append(("add", target))
+                self.assertEqual(actions, expected, (gate, status))
+
+    def test_owner_issue_go_at_gate_is_never_touched(self):
+        for gate in ("money", "publication"):
+            text = body(created_by="Marcel", type_="bug", **{"Owner gate": gate})
+            actions, _ = self.plan(issue(31, ["go", "bug"], text=text))
+            self.assertEqual(actions, [], gate)
+
+    def plan_go_at_gate(self, events, comments, gate="money"):
+        text = body(created_by="agent", type_="bug", **{"Owner gate": gate})
+        return reconcile.plan_issue(issue(32, ["go", "bug"], text=text),
+                                    lambda: events, lambda: comments)
+
+    def test_go_at_gate_set_by_owner_stays(self):
+        ev = [labeled("go", "2026-12-20T10:00:00Z", "Marcel-Bich")]
+        actions, notes = self.plan_go_at_gate(ev, [])
+        self.assertEqual(actions, [])
+        self.assertTrue(any("approved by owner" in n for n in notes))
+
+    def test_go_at_gate_set_by_agent_after_owner_comment_stays(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z")]
+        actions, _ = self.plan_go_at_gate(ev, co, gate="publication")
+        self.assertEqual(actions, [])
+
+    def test_go_at_gate_set_by_agent_without_owner_goes_back(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        for co in ([], [comment("perpetua-git", "2026-12-20T10:00:00Z")],
+                   [comment("Marcel-Bich", "2026-12-20T12:00:00Z")]):  # owner comment after go
+            actions, _ = self.plan_go_at_gate(ev, co)
+            self.assertEqual(actions, [("remove", "go"), ("add", "clarify")], co)
+
+    def test_go_at_gate_newest_go_by_agent_counts(self):
+        ev = [labeled("go", "2026-12-20T09:00:00Z", "Marcel-Bich"),
+              labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        actions, _ = self.plan_go_at_gate(ev, [])
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_go_at_gate_without_events_goes_back(self):
+        actions, _ = self.plan_go_at_gate([], [comment("Marcel-Bich", "2026-12-20T10:00:00Z")])
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_owner_issue_in_clarify_stays(self):
         actions, _ = self.plan(issue(6, ["clarify", "feature"]))
@@ -287,16 +384,39 @@ class StopTests(unittest.TestCase):
         self.assertEqual((code, api.calls), (0, []))
         self.assertIn("stopped: STOP file present in perpetua-labs/state", lines[0])
 
-    def test_state_unreadable_means_cannot_verify(self):
+    def test_state_unreadable_means_cannot_verify_and_red(self):
+        # token set but without state access: nothing reconciled, run red (no silent green)
         err = reconcile.ApiError("HTTP 404 on GET repos/perpetua-labs/state/contents", 404)
         code, lines, api = self.main({"perpetua-labs/state": err})
-        self.assertEqual((code, api.calls), (0, []))
-        self.assertIn("skip: cannot verify STOP in perpetua-labs/state", lines[0])
+        self.assertEqual((code, api.calls), (1, []))
+        self.assertIn("error: cannot verify STOP in perpetua-labs/state", lines[0])
 
-    def test_dot_wake_network_error_means_cannot_verify(self):
+    def test_dot_wake_network_error_means_cannot_verify_and_red(self):
         code, lines, api = self.main({"perpetua-labs/dot-wake": OSError("timed out")})
-        self.assertEqual(api.calls, [])
+        self.assertEqual((code, api.calls), (1, []))
         self.assertIn("cannot verify STOP in perpetua-labs/dot-wake", lines[0])
+
+    def test_http_exception_in_stop_check_means_cannot_verify(self):
+        import http.client
+        err = http.client.IncompleteRead(b"")
+        code, lines, api = self.main({"perpetua-labs/state": err})
+        self.assertEqual((code, api.calls), (1, []))
+
+    def test_http_exception_on_one_issue_does_not_stop_the_others(self):
+        import http.client
+        agent = body(created_by="agent", type_="bug")
+        api = FakeApi([issue(1, ["clarify", "bug"], text=agent),
+                       issue(2, ["clarify", "bug"], text=agent)])
+        orig = api.remove_label
+
+        def flaky(number, name):
+            if number == 1:
+                raise http.client.IncompleteRead(b"")
+            orig(number, name)
+        api.remove_label = flaky
+        violations, errors = reconcile.run(api, out=lambda s: None)
+        self.assertEqual(errors, 1)
+        self.assertIn(("add", 2, ("go",)), api.calls)
 
 
 class HttpApiTests(unittest.TestCase):
@@ -331,6 +451,21 @@ class HttpApiTests(unittest.TestCase):
         finally:
             urllib.request.urlopen = orig
         self.assertNotIn("secret-host", str(ctx.exception))
+
+    def test_incomplete_read_becomes_api_error(self):
+        import http.client
+        import urllib.request
+        orig = urllib.request.urlopen
+
+        def boom(*a, **k):
+            raise http.client.IncompleteRead(b"partial secret")
+        urllib.request.urlopen = boom
+        try:
+            with self.assertRaises(reconcile.ApiError) as ctx:
+                reconcile.HttpApi("o/r", "t").open_issues()
+        finally:
+            urllib.request.urlopen = orig
+        self.assertNotIn("secret", str(ctx.exception))
 
     def test_root_names_rejects_file_answer(self):
         api = reconcile.HttpApi("o/r", "t")

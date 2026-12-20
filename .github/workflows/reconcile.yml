@@ -8,7 +8,8 @@
 #
 # Logs are public: tools/reconcile.py prints issue numbers and label names only.
 # Not-Aus: while STOP exists on main of dot-wake or state the reconciler does nothing;
-# if state cannot be read it logs "cannot verify STOP" and does nothing either.
+# if state cannot be read it logs "cannot verify STOP", does nothing and ends red
+# (the secret is set but lacks a permission: a setup fault, never a silent green).
 #
 # Trigger: the dot dispatches this workflow at the start of every run (library
 # docs/work-system.md); the schedule is only a fallback (GitHub may delay or skip it).

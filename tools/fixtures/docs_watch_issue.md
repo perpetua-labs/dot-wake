@@ -1,0 +1,65 @@
+### Requirement (verbatim)
+
+> "Die Startlektüre ist höchstens 30.000 Byte groß. Jede Regel ist nur einmal definiert"
+
+Befund am Commit 0123456789abcdef0123456789abcdef01234567:
+
+```
+doccheck: VIOLATION | start set 30002/30000 B | 24 docs | 15 rule IDs
+    7298 B  core/AGENTS.md
+- start set over 30000 B
+```
+
+### Success Criteria (= DoD)
+
+- [ ] `python3 tools/doccheck.py --core ../core` endet mit OK (Exit 0).
+- [ ] Keine Regel verloren: verschobene Texte unverändert nach `archive/`, Eintrag in `archive/rule-map.md`.
+- [ ] Startlektüre und Regeln nach core AGENTS.md A3; Verfahren in `docs/instruction-fields.md`.
+
+### Created by
+
+agent
+
+### Parent
+
+none
+
+### Type
+
+chore
+
+### Priority
+
+normal
+
+### Target repo
+
+library
+
+### Model tier
+
+Astra low (any implementation)
+
+### Owner gate
+
+none
+
+### ui
+
+false
+
+### clarify_owner
+
+agent
+
+### Implemented
+
+- (not started)
+
+### Verify
+
+- doccheck: fail
+
+### History
+
+- created by workflow docs-watch (run 4242, credo item #9)
