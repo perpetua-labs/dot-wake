@@ -1,0 +1,90 @@
+# Wakes perpetua-labs-dot by commenting "wake" on PR #1, but only when the last wake
+# (from anyone: this workflow or the credo bridge) is at least WAKE_INTERVAL_MIN ago.
+# Every recorded wake updates state/last-wake.json (timestamp + counter); that commit
+# also keeps the repository active so GitHub never disables the schedule.
+#
+# Scheduled and comment-triggered runs only execute while the repository is public
+# (free runner minutes). In a private repository they are skipped and cost nothing;
+# workflow_dispatch always runs, for manual tests.
+name: wake
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  issue_comment:
+    types: [created]
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Wake now, ignoring the interval"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: wake
+  cancel-in-progress: false
+
+env:
+  WAKE_PR: "1"
+  WAKE_INTERVAL_MIN: "30"
+  STATE_PATH: state/last-wake.json
+
+jobs:
+  wake:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.repository.private == false &&
+       (github.event_name == 'schedule' ||
+        (github.event_name == 'issue_comment' &&
+         github.event.issue.number == 1 &&
+         github.event.comment.body == 'wake')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      EVENT: ${{ github.event_name }}
+      FORCE: ${{ inputs.force }}
+    steps:
+      - name: Wake if due and record it
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+          now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # Current state (missing file = never woken).
+          if state=$(gh api "repos/$REPO/contents/$STATE_PATH" 2>/dev/null); then
+            sha=$(jq -r .sha <<<"$state")
+            body=$(jq -r .content <<<"$state" | base64 -d)
+            last=$(jq -r .last_wake <<<"$body")
+            count=$(jq -r .count <<<"$body")
+          else
+            sha=""; last="1970-01-01T00:00:00Z"; count=0
+          fi
+          age_min=$(( (now - $(date -u -d "$last" +%s)) / 60 ))
+          echo "last wake: $last ($age_min min ago), count: $count"
+
+          source="comment"
+          if [ "$EVENT" != "issue_comment" ]; then
+            if [ "$FORCE" != "true" ] && [ "$age_min" -lt "$WAKE_INTERVAL_MIN" ]; then
+              echo "not due (interval $WAKE_INTERVAL_MIN min)"; exit 0
+            fi
+            gh api "repos/$REPO/issues/$WAKE_PR/comments" -f body=wake >/dev/null
+            source="$EVENT"
+            echo "wake comment posted"
+          fi
+
+          count=$((count + 1))
+          new=$(jq -n --arg t "$now_iso" --arg s "$source" --argjson c "$count" \
+            '{last_wake: $t, source: $s, count: $c}')
+          args=(-X PUT "repos/$REPO/contents/$STATE_PATH"
+                -f message="wake #$count ($source)"
+                -f content="$(printf '%s\n' "$new" | base64 -w0)")
+          [ -n "$sha" ] && args+=(-f sha="$sha")
+          gh api "${args[@]}" >/dev/null
+          echo "recorded: $new"
