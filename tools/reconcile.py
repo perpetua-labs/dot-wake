@@ -234,9 +234,13 @@ def gate_since(edits, body, created_at, gate):
     the current body). The time is, in this order (V26, 5-audit-8 A8-2):
     - the last recorded change into `gate` (the previous recorded body had another value);
     - else the first recorded edit: the body before it is not recorded, so it may have
-      set the gate; this also applies when that edit only wrote the approval line, so an
-      approval cited before it is discarded (fail safe, Owner decision open);
+      set the gate (fail safe);
     - else created_at (no body edit).
+    A line-only edit never moves the time (V31, #6 cold read 12 B1): an edit whose text
+    differs from the previous recorded text only by `Owner approval` lines, or a first
+    recorded edit that holds such a line (the dot writes the line in a body write of its
+    own, state README step 6 b, so the body before it is the same text without the line).
+    So the approval the dot writes in step 6 b still holds in step 7 of the same run.
     None when an edit has no time or text, or when the history does not end at the
     current body (an edit ran in between; the next run reads it again).
     """
@@ -249,10 +253,21 @@ def gate_since(edits, body, created_at, gate):
     since, prev = created_at or "", None
     for i, (edit, text) in enumerate(zip(ordered, texts)):
         value = _gate_of(text)
-        if i == 0 or (value == gate and prev != gate):
+        if i == 0:
+            if not APPROVAL_LINE.search(text):
+                since = edit["editedAt"]
+        elif (_without_approval(text) != _without_approval(texts[i - 1])
+              and value == gate and prev != gate):
             since = edit["editedAt"]
         prev = value
     return since
+
+
+def _without_approval(text):
+    """Body lines without `Owner approval` lines and blank lines, line ends stripped: two
+    texts that differ only by such lines compare equal (V31)."""
+    return [line.rstrip() for line in text.split("\n")
+            if line.strip() and not APPROVAL_LINE.match(line)]
 
 
 def owner_approved_go(body, gate, events, comments_fn, since_fn, owners=OWNER_LOGINS):

@@ -681,14 +681,14 @@ class GateHistoryTests(unittest.TestCase):
         again = edits + [edit("12:10", self.text("money", 77))]
         self.assertEqual(self.plan(self.text("money", 77), again, events, comments), self.BACK)
 
-    def test_approval_line_written_as_first_recorded_edit_is_fail_safe(self):
-        # V26 (5-audit-8 A8-2): the first recorded edit may have set the gate, its predecessor
-        # is not recorded, so an approval before it is discarded, even when that edit only
-        # wrote the line. Trade-off recorded in the item, Owner decision open.
+    def test_approval_line_written_as_first_recorded_edit_keeps_the_approval(self):
+        # V31 (#6 cold read 12 B1): an edit that only adds the dot's own line
+        # `Owner approval` is no gate change. Gate set at creation, owner GO at 10:00, the
+        # line as the first recorded edit at 10:05, go at 10:06: approved in the same run.
         edits = [edit("10:05", self.text("money", 77))]
         events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
         comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
-        self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), self.BACK)
+        self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), [])
 
     def test_history_not_ending_at_current_body_fails_closed(self):
         edits = [edit("10:05", self.text("money", 77))]
@@ -713,9 +713,15 @@ class GateHistoryTests(unittest.TestCase):
                          "2026-12-20T11:30:00Z")
         # an edit that keeps the gate does not move the time; the first recorded edit is the
         # gate time when nothing changed later (V26), not the creation
-        kept = [edit("10:30", self.text("money", 77)), edit("11:00", text)]
+        plain = body(created_by="agent", type_="bug", **{"Owner gate": "money"})
+        kept = [edit("10:30", plain), edit("11:00", text)]
         self.assertEqual(reconcile.gate_since(kept, text, self.CREATED, "money"),
                          "2026-12-20T10:30:00Z")
+        # V31: a first recorded edit that holds the approval line is line-only, so
+        # without a later change the creation stays the gate time
+        lined = [edit("10:30", self.text("money", 77)), edit("11:00", text)]
+        self.assertEqual(reconcile.gate_since(lined, text, self.CREATED, "money"),
+                         self.CREATED)
         # CRLF in the stored text does not matter
         crlf = [edit("10:30", self.text("none", 77).replace("\n", "\r\n")), edit("11:30", text)]
         self.assertEqual(reconcile.gate_since(crlf, text, self.CREATED, "money"),
@@ -800,6 +806,86 @@ class GateTimeTests(unittest.TestCase):
         events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
         comments = [comment(OWNER, "2026-12-20T08:59:00Z", cid=77)]
         self.assertEqual(self.plan(self.line_text("money", 77), [], events, comments), self.BACK)
+
+
+class ApprovalLineEditTests(unittest.TestCase):
+    """V31 (#6 cold read 12 B1, #5 re-audit 9 Q-D): a body edit whose only change is the
+    dot's own line `Owner approval` (added, replaced or removed) does not move gate_since,
+    so the approval written in state README step 6 b still holds in step 7 of the same run.
+    Any other body edit keeps the V26 rules."""
+
+    URL = "https://github.com/perpetua-labs/library/issues/32#issuecomment-%d"
+    CREATED = "2026-12-20T09:00:00Z"
+    BACK = [("remove", "go"), ("add", "clarify")]
+
+    def gate_text(self, gate, type_="bug"):
+        return body(created_by="agent", type_=type_, **{"Owner gate": gate})
+
+    def line_text(self, gate, cid, type_="bug"):
+        return self.gate_text(gate, type_) + "\n\nOwner approval: %s %s\n" % (gate, self.URL % cid)
+
+    def plan(self, text, edits, events, comments):
+        iss = issue(32, ["go", "bug"], text=text, author="perpetua-git")
+        iss["created_at"] = self.CREATED
+        actions, _ = reconcile.plan_issue(iss, lambda: events, lambda: comments,
+                                          edits_fn=lambda: edits)
+        return actions
+
+    def since(self, edits, gate="money"):
+        return reconcile.gate_since(edits, edits[-1]["diff"], self.CREATED, gate)
+
+    def test_gate_set_at_creation_go_comment_then_line_is_approved(self):
+        # the B1 case: form issue with gate money, no earlier body edit
+        edits = [edit("10:05", self.line_text("money", 77))]
+        self.assertEqual(self.since(edits), self.CREATED)
+        events = [labeled("go", "2026-12-20T10:06:00Z")]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments), [])
+
+    def test_creation_snapshot_then_line_is_approved(self):
+        # if the oldest recorded entry is the body at creation, the line edit is compared
+        # with it and does not move the time either
+        edits = [edit("09:00", self.gate_text("money")), edit("10:05", self.line_text("money", 77))]
+        self.assertEqual(self.since(edits), "2026-12-20T09:00:00Z")
+        events = [labeled("go", "2026-12-20T10:06:00Z")]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments), [])
+
+    def test_replacing_the_line_is_no_gate_change(self):
+        edits = [edit("10:05", self.gate_text("money")), edit("10:20", self.line_text("money", 77)),
+                 edit("10:40", self.line_text("money", 78))]
+        self.assertEqual(self.since(edits), "2026-12-20T10:05:00Z")
+
+    def test_other_first_edit_after_the_comment_still_moves_the_time(self):
+        # the first recorded edit changes more than the line (formatting): V26 fail-safe
+        edits = [edit("10:05", self.gate_text("money", type_="feature")),
+                 edit("10:20", self.line_text("money", 77))]
+        self.assertEqual(self.since(edits), "2026-12-20T10:05:00Z")
+        events = [labeled("go", "2026-12-20T10:30:00Z")]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments),
+                         self.BACK)
+
+    def test_real_body_edit_after_the_line_and_the_comment_moves_the_time(self):
+        # line written as the first edit (line-only), owner GO before it; then a real edit
+        # that is not line-only changes the gate away and back after the comment
+        edits = [edit("10:05", self.line_text("money", 77)),
+                 edit("10:20", self.line_text("none", 77)),
+                 edit("10:30", self.line_text("money", 77))]
+        self.assertEqual(self.since(edits), "2026-12-20T10:30:00Z")
+        events = [labeled("go", "2026-12-20T10:40:00Z")]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments),
+                         self.BACK)
+
+    def test_line_written_together_with_a_gate_change_moves_the_time(self):
+        # one edit sets the gate and adds the line: that is a gate change, not line-only
+        edits = [edit("10:05", self.gate_text("none")), edit("10:20", self.line_text("money", 77))]
+        self.assertEqual(self.since(edits), "2026-12-20T10:20:00Z")
+        events = [labeled("go", "2026-12-20T10:30:00Z")]
+        comments = [comment(OWNER, "2026-12-20T10:10:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments),
+                         self.BACK)
 
 
 class EditsReadTests(unittest.TestCase):
