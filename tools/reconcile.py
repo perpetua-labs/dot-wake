@@ -169,15 +169,17 @@ def is_agent_issue(issue, sections):
 # never lifted to go); an agent issue gets one GATE_COMMENT so the dot fixes it.
 # rights holds only the single rights collection issue, recognised by its fixed
 # title RIGHTS_TITLE (case and outer spaces ignored). On any other issue rights is
-# a misuse: reported (VIOLATION) and handled like none in every status, clarify
-# included, so no work item is held (A6: "Nothing is blocked"; 13-audit-7 A7-3).
+# a misuse: reported (VIOLATION) and held like an invalid value (no go; an agent
+# issue gets the GATE_COMMENT; 13-audit-7 A7-3).
 # A formatted owner issue without status goes to clarify once, so the dot judges
 # it for GO (5-audit-5 M1). The form field clarify_owner is informational only:
 # the reconciler ignores it; the only waits are the Owner gate values (Q11).
 # A go at a waiting gate (any issue, any author) stays only with Marcel's approval
 # for exactly that gate value (owner_approved_go); otherwise it goes back to clarify,
-# also when the gate changed after the go (5-audit-6 B1). The rights collection
-# issue is never built, so it never stays in go.
+# also when the gate changed after the go (5-audit-6 B1). The approval must also
+# postdate the last change of the gate into its current value (gate_since, from the
+# body edit history; 13-audit-7 A7-2). The rights collection issue is never built,
+# so it never stays in go.
 GATES_BUILDABLE = ("none", "pilot")
 GATES_WAITING = ("money", "publication", "rights")
 GATES_APPROVABLE = ("money", "publication")
@@ -216,15 +218,48 @@ def newest_go(events):
     return max(gos, key=lambda ev: ev.get("created_at", "")) if gos else None
 
 
-def owner_approved_go(body, gate, events, comments_fn, owners=OWNER_LOGINS):
+def _gate_of(text):
+    """Normalized Owner gate of a body text (None when missing, invalid or repeated)."""
+    return owner_gate(parse_sections(text), duplicate_sections(text))
+
+
+def gate_since(edits, body, created_at, gate):
+    """ISO time of the last change of the Owner gate into `gate`, or None.
+
+    edits: the body edits of the issue (GitHub userContentEdits: editedAt, diff). The
+    diff is the full body after that edit (checked against library: the newest diff is
+    the current body). The gate before the first recorded edit is not recorded; it is
+    taken as unchanged since created_at, because the approval line itself is usually
+    the first edit. None (fail closed) when an edit has no time or text, or when the
+    history does not end at the current body (an edit ran in between; the next run
+    reads it again).
+    """
+    ordered = sorted(edits, key=lambda e: e.get("editedAt") or "")
+    if any(not e.get("editedAt") or not isinstance(e.get("diff"), str) for e in ordered):
+        return None
+    texts = [_lf(e["diff"]) for e in ordered]
+    if texts and texts[-1] != _lf(body):
+        return None
+    since, prev = created_at or "", None
+    for i, (edit, text) in enumerate(zip(ordered, texts)):
+        value = _gate_of(text)
+        if i and value == gate and prev != gate:
+            since = edit["editedAt"]
+        prev = value
+    return since
+
+
+def owner_approved_go(body, gate, events, comments_fn, since_fn, owners=OWNER_LOGINS):
     """True when the newest `go` at a money or publication gate carries Marcel's
     approval for exactly that gate: the body has a line
     `Owner approval: <gate> <comment URL>` (the agent judges his text, A6 a, and
     writes the line) with gate equal to the current field value. The cited comment
     must exist on this issue, be by an owner login, not be a reconciler comment
-    (marker) and predate the go. A go label never counts, whoever set it: the
-    reconciler (owner token), the setup tooling and Marcel all label under the owner
-    login (5-audit-6 B1). The comment text is not read here."""
+    (marker), predate the go and be newer than the last change of the gate into its
+    current value (since_fn, see gate_since; None means unknown, not approved). A go
+    label never counts, whoever set it: the reconciler (owner token), the setup tooling
+    and Marcel all label under the owner login (5-audit-6 B1). The comment text is not
+    read here."""
     if gate not in GATES_APPROVABLE:
         return False
     last = newest_go(events)
@@ -237,12 +272,15 @@ def owner_approved_go(body, gate, events, comments_fn, owners=OWNER_LOGINS):
             ids.add(m.group(1))
     if not ids:
         return False
+    since = since_fn()
+    if since is None:
+        return False
     when = last.get("created_at", "")
     for c in comments_fn():
         if (str(c.get("id")) in ids
                 and is_owner((c.get("user") or {}).get("login"), owners)
                 and RECONCILER_MARKER not in (c.get("body") or "")
-                and c.get("created_at", "") <= when):
+                and since < c.get("created_at", "") <= when):
             return True
     return False
 
@@ -273,13 +311,14 @@ STATUS_PRECEDENCE = ("archived", "verified", "done", "parked/hold", "future", "b
                      "clarify", "go")
 
 
-def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None):
+def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None,
+               edits_fn=lambda: []):
     """Return (actions, notes) for one issue.
 
     actions: list of ("add"|"remove", label) or ("comment", text)
     notes:   short strings with label names only (safe for public logs)
-    events_fn, comments_fn: callables returning the issue events / comments,
-    only called when needed
+    events_fn, comments_fn, edits_fn: callables returning the issue events, comments
+    and body edits (gate history), only called when needed
     collection: number of the rights collection issue (run()), None = by title only
     """
     labels = [lbl["name"] for lbl in issue.get("labels", [])]
@@ -317,13 +356,14 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None):
     gate = owner_gate(sections, dups)
     misuse = gate == "rights" and not is_rights_collection(issue, collection)
     if misuse:
-        notes.append("VIOLATION Owner gate rights on a work item, handled like none")
-        gate = "none"
+        notes.append("VIOLATION Owner gate rights on a work item, held like an invalid value")
+        gate = None
     waiting = gate not in GATES_BUILDABLE  # money, publication, rights or invalid
     label = gate or "invalid"
     problem = hint = None
     if gated and gate is None:
-        notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
+        if not misuse:  # the misuse note above already reports it
+            notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
         if current in (None, "clarify", "go"):
             problem = "empty or invalid"
     if current is None:
@@ -343,7 +383,11 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None):
         notes.append("agent issue in clarify -> go")
     elif current == "go" and waiting:
         events = events_fn()
-        if owner_approved_go(issue.get("body"), gate, events, comments_fn):
+
+        def since_fn():
+            return gate_since(edits_fn(), issue.get("body"), issue.get("created_at"), gate)
+
+        if owner_approved_go(issue.get("body"), gate, events, comments_fn, since_fn):
             notes.append("issue at %s gate in go, approved by owner" % label)
         else:
             target = "clarify"
@@ -402,6 +446,42 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None):
 # ---------------------------------------------------------------- transport
 
 
+GRAPHQL_URL = "https://api.github.com/graphql"
+# The Owner gate is body text and issue events carry no body edits, so the time of a
+# gate change comes from the body edit history (read-only; 13-audit-7 A7-2).
+EDITS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!, $after: String) {"
+    " repository(owner: $owner, name: $name) { issue(number: $number) {"
+    " userContentEdits(first: 100, after: $after) {"
+    " pageInfo { hasNextPage endCursor } nodes { editedAt diff } } } } }"
+)
+EDIT_PAGES = 50
+
+
+def _edit_nodes(graphql, repo, number):
+    """All body edits of an issue (editedAt, diff), read in pages. Errors carry no
+    answer content, so a failed read is logged by type and number only."""
+    owner, _, name = repo.partition("/")
+    nodes, after = [], None
+    for _ in range(EDIT_PAGES):
+        data = graphql({"query": EDITS_QUERY, "variables": {
+            "owner": owner, "name": name, "number": number, "after": after}})
+        if not isinstance(data, dict) or data.get("errors"):
+            raise ApiError("GraphQL read of body edits failed on issue %d" % number)
+        repo_data = (data.get("data") or {}).get("repository") or {}
+        conn = (repo_data.get("issue") or {}).get("userContentEdits")
+        if not isinstance(conn, dict) or not isinstance(conn.get("nodes"), list):
+            raise ApiError("GraphQL answer without body edits on issue %d" % number)
+        nodes.extend(conn["nodes"])
+        page = conn.get("pageInfo") or {}
+        if not page.get("hasNextPage"):
+            return nodes
+        after = page.get("endCursor")
+        if not after:
+            raise ApiError("GraphQL page without cursor on issue %d" % number)
+    raise ApiError("too many body edit pages on issue %d" % number)
+
+
 class ApiError(Exception):
     def __init__(self, message, status=None):
         super().__init__(message)
@@ -452,6 +532,12 @@ class HttpApi:
     def comments(self, number):
         return self._paged("repos/%s/issues/%d/comments?per_page=100" % (self.repo, number))
 
+    def graphql(self, payload):
+        return self._call("POST", GRAPHQL_URL, payload)[0]
+
+    def edits(self, number):
+        return _edit_nodes(self.graphql, self.repo, number)
+
     def root_names(self, repo):
         """File names in the root of main of repo (proves Contents read access)."""
         page, _ = self._call("GET", "repos/%s/contents?ref=main" % repo)
@@ -498,6 +584,9 @@ class GhApi(HttpApi):
     def _paged(self, path):
         # one compact JSON object per line; works with old gh releases (no --slurp)
         return self._gh(["--paginate", "--jq", ".[]", path], lines=True)
+
+    def graphql(self, payload):
+        return self._gh(["-X", "POST", "--input", "-", "graphql"], payload)
 
     def add_labels(self, number, names):
         self._gh(["-X", "POST", "--input", "-", "repos/%s/issues/%d/labels" % (self.repo, number)],
@@ -573,7 +662,12 @@ def reconcile_issue(api, issue, dry_run, out, collection=None):
             cache["co"] = api.comments(number)
         return cache["co"]
 
-    actions, notes = plan_issue(issue, events_fn, comments_fn, collection)
+    def edits_fn():
+        if "ed" not in cache:
+            cache["ed"] = api.edits(number)
+        return cache["ed"]
+
+    actions, notes = plan_issue(issue, events_fn, comments_fn, collection, edits_fn)
     violations = 0
     for note in notes:
         out("#%d %s" % (number, note))

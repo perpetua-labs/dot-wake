@@ -40,11 +40,12 @@ def issue(number, labels=(), text=None, pr=False, author="Marcel-Bich", title=No
 
 
 class FakeApi:
-    def __init__(self, issues=(), events=None, roots=None, fail_remove=()):
+    def __init__(self, issues=(), events=None, roots=None, fail_remove=(), edits=None):
         self.issues = list(issues)
         self.ev = events or {}
         self.roots = roots or {}  # repo -> list of names, or an exception to raise
         self.fail_remove = set(fail_remove)
+        self.ed = edits or {}  # number -> body edits (editedAt, diff)
         self.calls = []
 
     def open_issues(self):
@@ -63,6 +64,10 @@ class FakeApi:
     def comments(self, number):
         self.calls.append(("comments", number))
         return []
+
+    def edits(self, number):
+        self.calls.append(("edits", number))
+        return self.ed.get(number, [])
 
     def add_labels(self, number, names):
         self.calls.append(("add", number, tuple(names)))
@@ -235,8 +240,8 @@ class PlanTests(unittest.TestCase):
             "pilot": {None: "go", "clarify": "go"},
             "money": {None: "clarify", "go": "clarify"},
             "publication": {None: "clarify", "go": "clarify"},
-            # rights on a work item (not the collection issue) counts as none
-            "rights": {None: "go", "clarify": "go"},
+            # rights on a work item (not the collection issue) is held like an invalid value
+            "rights": {None: "clarify", "go": "clarify"},
         }
         for gate, rules in moved.items():
             for status in [None] + reconcile.STATUS:
@@ -316,12 +321,14 @@ class PlanTests(unittest.TestCase):
         actions, _ = self.plan_go_at_gate(ev, [], gate="")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify"), ask])
 
-    def test_probe_s2_rights_misuse_lift_then_money_goes_back(self):
-        # probe S2: rights misuse in clarify is lifted like none; the dot then sets money
-        # from the text; the automatic go must not pass the money gate
+    def test_probe_s2_rights_misuse_is_held_then_money_goes_back(self):
+        # probe S2 (13-audit-7 A7-3): rights misuse in clarify is held like an invalid
+        # value (no lift to go, one comment); the dot sets the field from the text, and a
+        # go at money must not pass the money gate
         t0 = body(created_by="agent", type_="feature", **{"Owner gate": "rights"})
         actions, _ = self.plan(issue(52, ["clarify", "feature"], text=t0, author="perpetua-git"))
-        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
+        self.assertEqual(actions, [("comment", reconcile.GATE_COMMENT.format(
+            problem="empty or invalid"))])
         t1 = body(created_by="agent", type_="feature", **{"Owner gate": "money"})
         for actor in ("Marcel-Bich", "perpetua-git"):
             ev = [labeled("go", "2026-12-20T10:00:00Z", actor)]
@@ -478,21 +485,41 @@ class PlanTests(unittest.TestCase):
         lines = []
         reconcile.run(api, out=lines.append)
         self.assertNotIn(("remove", 19, "clarify"), api.calls)
-        self.assertIn(("remove", 60, "clarify"), api.calls)
-        self.assertIn(("add", 60, ("go",)), api.calls)
+        # 60 is a misuse: held like an invalid value, so no lift to go, one comment
+        self.assertNotIn(("remove", 60, "clarify"), api.calls)
+        self.assertNotIn(("add", 60, ("go",)), api.calls)
+        self.assertTrue(any(c[0] == "comment" and c[1] == 60 and reconcile.GATE_MARKER in c[2]
+                            for c in api.calls))
         self.assertTrue(any(line.startswith("#60 VIOLATION") for line in lines))
 
-    def test_rights_gate_on_work_item_is_misuse_and_never_blocks(self):
-        # probe P1 (13-audit-4 A4-1): feature work item, gate rights, by the agent account.
-        # 13-audit-7 A7-3: a misused rights gate behaves like none in every status, also
-        # in clarify (no hold, no gate comment); the VIOLATION note stays.
+    def test_rights_gate_on_work_item_is_held_like_invalid(self):
+        # probe P1 (13-audit-4 A4-1), 13-audit-7 A7-3: a misused rights gate on a work
+        # item is held like an invalid value: never go, one GATE_COMMENT for an agent
+        # issue, one VIOLATION note (no second one for the invalid gate)
+        ask = ("comment", reconcile.GATE_COMMENT.format(problem="empty or invalid"))
         text = body(created_by="agent", type_="feature", **{"Owner gate": "rights"})
-        for labels, expected in ((["go", "feature"], []),
-                                 (["clarify", "feature"], [("remove", "clarify"), ("add", "go")]),
-                                 (["feature"], [("add", "go")])):
+        for labels, expected in ((["go", "feature"], [("remove", "go"), ("add", "clarify"), ask]),
+                                 (["clarify", "feature"], [ask]),
+                                 (["feature"], [("add", "clarify"), ask])):
             actions, notes = self.plan(issue(41, labels, text=text, author="perpetua-git"))
             self.assertEqual(actions, expected, labels)
-            self.assertIn("VIOLATION Owner gate rights on a work item, handled like none", notes)
+            self.assertEqual([n for n in notes if n.startswith("VIOLATION")],
+                             ["VIOLATION Owner gate rights on a work item, held like an "
+                              "invalid value"], labels)
+        # the gate comment is posted once: an earlier one on the issue suppresses it
+        earlier = [comment("perpetua-git", "2026-12-20T10:00:00Z", cid=4, text=ask[1])]
+        actions, _ = reconcile.plan_issue(issue(41, ["clarify", "feature"], text=text,
+                                                author="perpetua-git"),
+                                          lambda: [], lambda: earlier)
+        self.assertEqual(actions, [])
+
+    def test_rights_misuse_on_owner_issue_is_held_without_comment(self):
+        # Marcel's own work item with rights: held in clarify or go, no comment (only
+        # agent issues get the GATE_COMMENT), VIOLATION note stays
+        text = body(created_by="Marcel", type_="feature", **{"Owner gate": "rights"})
+        actions, notes = self.plan(issue(44, ["go", "feature"], text=text, author="Marcel-Bich"))
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+        self.assertTrue(any(n.startswith("VIOLATION Owner gate rights") for n in notes))
 
     def test_approval_line_with_crlf_keeps_go(self):
         # body saved with Windows line endings (13-audit-4 A4-3)
@@ -597,6 +624,173 @@ class PlanTests(unittest.TestCase):
         api = FakeApi([issue(1, ["go", "feature"])])
         reconcile.run(api, out=lambda s: None)
         self.assertEqual([c for c in api.calls if c[0] == "events"], [])
+
+
+def edit(hhmm, diff):
+    """A body edit on 2026-12-20 at hhmm UTC; diff is the full body after the edit."""
+    return {"editedAt": "2026-12-20T%s:00Z" % hhmm, "diff": diff}
+
+
+class GateHistoryTests(unittest.TestCase):
+    """13-audit-7 A7-2: an approval counts only after the last change of the gate into
+    its current value, taken from the body edit history (gate_since)."""
+
+    URL = "https://github.com/perpetua-labs/library/issues/32#issuecomment-%d"
+    CREATED = "2026-12-20T09:00:00Z"
+
+    def text(self, gate, cid):
+        """Body with the Owner gate value and an approval line citing comment cid."""
+        t = body(created_by="agent", type_="bug", **{"Owner gate": gate})
+        return t + "\n\nOwner approval: %s %s\n" % (gate, self.URL % cid)
+
+    def plan(self, text, edits, events, comments):
+        iss = issue(32, ["go", "bug"], text=text, author="perpetua-git")
+        iss["created_at"] = self.CREATED
+        actions, _ = reconcile.plan_issue(iss, lambda: events, lambda: comments,
+                                          edits_fn=lambda: edits)
+        return actions
+
+    BACK = [("remove", "go"), ("add", "clarify")]
+
+    def test_money_none_money_old_approval_does_not_count(self):
+        # approved money at 10:00 (line and go 10:06); gate none at 10:30, money again at
+        # 11:30; the go label is still there and the old comment is cited: no money
+        edits = [edit("10:05", self.text("money", 77)),
+                 edit("10:30", self.text("none", 77)),
+                 edit("11:30", self.text("money", 77))]
+        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), self.BACK)
+
+    def test_money_none_money_new_approval_counts(self):
+        # Marcel comments again at 11:45, the dot cites it at 11:50, the go is set at 12:00
+        edits = [edit("10:05", self.text("money", 77)),
+                 edit("10:30", self.text("none", 77)),
+                 edit("11:30", self.text("money", 77)),
+                 edit("11:50", self.text("money", 78))]
+        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git"),
+                  labeled("go", "2026-12-20T12:00:00Z", "perpetua-git")]
+        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77),
+                    comment("Marcel-Bich", "2026-12-20T11:45:00Z", cid=78)]
+        self.assertEqual(self.plan(self.text("money", 78), edits, events, comments), [])
+        # the old comment cited again after the new gate change is still no approval
+        again = edits + [edit("12:10", self.text("money", 77))]
+        self.assertEqual(self.plan(self.text("money", 77), again, events, comments), self.BACK)
+
+    def test_approval_line_written_as_first_recorded_edit_counts(self):
+        # agent issue created with money, Marcel approves, the dot writes the line (the
+        # first recorded edit) and sets go: the gate did not change, so the approval holds
+        edits = [edit("10:05", self.text("money", 77))]
+        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), [])
+
+    def test_history_not_ending_at_current_body_fails_closed(self):
+        edits = [edit("10:05", self.text("money", 77))]
+        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        current = self.text("money", 77) + "\nedited after the read\n"
+        self.assertEqual(self.plan(current, edits, events, comments), self.BACK)
+
+    def test_edit_without_time_or_text_fails_closed(self):
+        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        for bad in ({"editedAt": None, "diff": self.text("money", 77)},
+                    {"editedAt": "2026-12-20T10:05:00Z", "diff": None}):
+            self.assertEqual(self.plan(self.text("money", 77), [bad], events, comments),
+                             self.BACK, bad)
+
+    def test_gate_since(self):
+        text = self.text("money", 77)
+        self.assertEqual(reconcile.gate_since([], text, self.CREATED, "money"), self.CREATED)
+        cycle = [edit("10:30", self.text("none", 77)), edit("11:30", text)]
+        self.assertEqual(reconcile.gate_since(cycle, text, self.CREATED, "money"),
+                         "2026-12-20T11:30:00Z")
+        # an edit that keeps the gate does not move the time
+        kept = [edit("10:30", self.text("money", 77)), edit("11:00", text)]
+        self.assertEqual(reconcile.gate_since(kept, text, self.CREATED, "money"), self.CREATED)
+        # CRLF in the stored text does not matter
+        crlf = [edit("10:30", self.text("none", 77).replace("\n", "\r\n")), edit("11:30", text)]
+        self.assertEqual(reconcile.gate_since(crlf, text, self.CREATED, "money"),
+                         "2026-12-20T11:30:00Z")
+        self.assertIsNone(reconcile.gate_since([edit("11:30", "other")], text, "", "money"))
+
+    def test_body_edits_are_read_only_for_an_approval_line(self):
+        plain = body(created_by="agent", type_="bug", **{"Owner gate": "money"})
+        ev = {50: [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]}
+        api = FakeApi([issue(50, ["go", "bug"], text=plain, author="perpetua-git")], events=ev)
+        reconcile.run(api, out=lambda s: None)
+        self.assertNotIn(("edits", 50), api.calls)
+        api = FakeApi([issue(50, ["go", "bug"], text=self.text("money", 77),
+                             author="perpetua-git")], events=ev,
+                      edits={50: [edit("10:05", self.text("money", 77))]})
+        reconcile.run(api, out=lambda s: None)
+        self.assertIn(("edits", 50), api.calls)
+        # no owner comment on the issue in this fake: the go is not approved
+        self.assertIn(("remove", 50, "go"), api.calls)
+
+
+class EditsReadTests(unittest.TestCase):
+    """The body edit read: pages, cursor, errors without content."""
+
+    def test_pages_are_followed_with_the_cursor(self):
+        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        pages = [{"data": {"repository": {"issue": {"userContentEdits": {
+                      "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+                      "nodes": [{"editedAt": "t1", "diff": "a"}]}}}}},
+                 {"data": {"repository": {"issue": {"userContentEdits": {
+                      "pageInfo": {"hasNextPage": False, "endCursor": None},
+                      "nodes": [{"editedAt": "t2", "diff": "b"}]}}}}}]
+        sent = []
+
+        def fake_graphql(payload):
+            sent.append(payload["variables"])
+            return pages.pop(0)
+        api.graphql = fake_graphql
+        nodes = api.edits(19)
+        self.assertEqual([n["editedAt"] for n in nodes], ["t1", "t2"])
+        self.assertEqual([v["after"] for v in sent], [None, "c1"])
+        self.assertEqual((sent[0]["owner"], sent[0]["name"], sent[0]["number"]),
+                         ("perpetua-labs", "library", 19))
+
+    def test_graphql_post_goes_to_the_graphql_endpoint(self):
+        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        seen = []
+        answer = {"data": {"repository": {"issue": {"userContentEdits": {
+            "pageInfo": {"hasNextPage": False}, "nodes": []}}}}}
+
+        def fake_call(method, path, payload=None):
+            seen.append((method, path))
+            return answer, ""
+        api._call = fake_call
+        self.assertEqual(api.edits(19), [])
+        self.assertEqual(seen, [("POST", reconcile.GRAPHQL_URL)])
+
+    def test_graphql_errors_become_api_error_without_content(self):
+        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        api.graphql = lambda payload: {"errors": [{"message": "secret detail"}]}
+        with self.assertRaises(reconcile.ApiError) as ctx:
+            api.edits(19)
+        self.assertNotIn("secret", str(ctx.exception))
+
+    def test_missing_issue_in_answer_is_api_error(self):
+        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        api.graphql = lambda payload: {"data": {"repository": {"issue": None}}}
+        with self.assertRaises(reconcile.ApiError):
+            api.edits(19)
+
+    def test_gh_transport_posts_the_same_query(self):
+        gh = reconcile.GhApi("perpetua-labs/library")
+        seen = []
+
+        def fake_gh(args, payload=None, lines=False):
+            seen.append((args, payload))
+            return {"data": {"repository": {"issue": {"userContentEdits": {
+                "pageInfo": {"hasNextPage": False}, "nodes": [{"editedAt": "t", "diff": "x"}]}}}}}
+        gh._gh = fake_gh
+        self.assertEqual(gh.edits(19), [{"editedAt": "t", "diff": "x"}])
+        self.assertEqual(seen[0][0], ["-X", "POST", "--input", "-", "graphql"])
+        self.assertEqual(seen[0][1]["variables"]["number"], 19)
 
 
 class RunTests(unittest.TestCase):
