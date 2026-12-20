@@ -56,6 +56,18 @@ RAW_COMMENT = (
     "treats a status label set by Marcel as his intent and sets it again after formatting.\n\n"
     + RECONCILER_MARKER
 )
+# Posted once per issue (the second marker prevents repeats) when an agent issue
+# cannot leave clarify because of its Owner gate field: an empty or invalid value, or
+# rights on an issue that is not the rights collection issue. The comment changes
+# updated_at, so the dot re-evaluates the issue on its next run and fixes the field
+# (library docs/work-system.md, Owner gate field).
+GATE_MARKER = "<!-- reconciler:owner-gate -->"
+GATE_COMMENT = (
+    "Reconciler: the Owner gate field of this agent issue is {problem}, so it is not "
+    "lifted to go. Dot: set a valid value (none, pilot, money, publication; rights only "
+    "on the issue titled \"Rights collection\"), judged from the issue text; the normal "
+    "flow follows (docs/work-system.md).\n\n" + GATE_MARKER + "\n" + RECONCILER_MARKER
+)
 
 HEADING = re.compile(r"^#{2,3}\s+(.+?)\s*$")
 
@@ -115,11 +127,13 @@ def is_agent_issue(issue, sections):
 
 # Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
 # verified), so a pilot issue may be built. money, publication and rights wait for
-# Marcel. An invalid value is reported and handled like money.
+# Marcel. An invalid or empty value is reported and handled like money (fail-safe:
+# never lifted to go); an agent issue gets one GATE_COMMENT so the dot fixes it.
 # rights holds only the single rights collection issue, recognised by its fixed
 # title RIGHTS_TITLE (case and outer spaces ignored). On any other issue rights is
 # a misuse: reported (VIOLATION) and handled like none, so no work item is held
-# (A6: "Nothing is blocked"). The form field clarify_owner is informational only:
+# (A6: "Nothing is blocked"); only an issue in clarify (no GO yet) stays there,
+# with one GATE_COMMENT. The form field clarify_owner is informational only:
 # the reconciler ignores it; the only waits are the Owner gate values (Q11).
 GATES_BUILDABLE = ("none", "pilot")
 GATES_WAITING = ("money", "publication", "rights")
@@ -232,13 +246,17 @@ def plan_issue(issue, events_fn, comments_fn=lambda: []):
     if resolved:
         target = current
         gate = owner_gate(sections)
-        if gate == "rights" and not is_rights_collection(issue):
+        misuse = gate == "rights" and not is_rights_collection(issue)
+        if misuse:
             notes.append("VIOLATION Owner gate rights on a work item, handled like none")
             gate = "none"
         waiting = gate not in GATES_BUILDABLE  # money, publication, rights or invalid
         label = gate or "invalid"
+        problem = None
         if gated and gate is None:
             notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
+            if current in (None, "clarify", "go"):
+                problem = "empty or invalid"
         if current is None:
             if agent and not waiting:
                 target = "go"
@@ -248,6 +266,10 @@ def plan_issue(issue, events_fn, comments_fn=lambda: []):
                 notes.append("agent issue at %s gate without status -> clarify" % label)
             else:
                 notes.append("formatted, waits for GO judgement (no status)")
+        elif current == "clarify" and agent and misuse:
+            # clarify has no GO yet: a misused rights gate does not lift it
+            problem = "rights on an issue not titled \"Rights collection\""
+            notes.append("agent issue in clarify with misused rights gate stays")
         elif current == "clarify" and agent and not waiting:
             target = "go"
             notes.append("agent issue in clarify -> go")
@@ -263,6 +285,9 @@ def plan_issue(issue, events_fn, comments_fn=lambda: []):
                 actions.append(("remove", name))
         if target and target not in status:
             actions.append(("add", target))
+        if problem and not any(GATE_MARKER in (c.get("body") or "") for c in comments_fn()):
+            actions.append(("comment", GATE_COMMENT.format(problem=problem)))
+            notes.append("owner gate comment posted (once)")
 
     # type: exactly one, taken from the form field when missing
     field_type = field_choice(sections, "Type", TYPES)

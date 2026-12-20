@@ -10,6 +10,8 @@ doccheck: VIOLATION | start set 30002/30000 B | 24 docs | 15 rule IDs
 - start set over 30000 B
 ```
 
+Fingerprint: `docs-watch-fp:920a7659d1ecf375`
+
 ### Success Criteria (= DoD)
 
 - [ ] `python3 tools/doccheck.py --core ../core` endet mit OK (Exit 0).

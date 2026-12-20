@@ -9,7 +9,9 @@
 #
 # Not-Aus: while a STOP file exists in dot-wake or in state (set by kill-switch.yml in either
 # repository), schedule and manual wakes post no comment and log "stopped". state is read
-# with LIBRARY_TOKEN (Contents read, same secret as reconcile.yml). PR comments are recorded as before.
+# with LIBRARY_TOKEN (Contents read, same secret as reconcile.yml); a root listing of state
+# proves read access before a 404 counts as "no STOP" (otherwise fail closed, owner V6).
+# PR comments are recorded as before. Probe test: tools/test_wake_stop.py (stubbed gh).
 name: wake
 # schedule re-registered 2026-12-20 after the visibility change
 
@@ -75,8 +77,12 @@ jobs:
           elif ! grep -q 'HTTP 404' <<<"$out"; then
             unreadable="$REPO: $out"
           fi
+          # state is private: a 404 also means "no access", so the root listing must prove
+          # read access first (as stop_check in tools/reconcile.py); only then 404 = no STOP.
           if [ -z "$LIBRARY_TOKEN" ]; then
             unreadable="${unreadable:+$unreadable; }$STATE_REPO: LIBRARY_TOKEN not set"
+          elif ! out=$(GH_TOKEN="$LIBRARY_TOKEN" gh api "repos/$STATE_REPO/contents?ref=main" 2>&1); then
+            unreadable="${unreadable:+$unreadable; }$STATE_REPO: no read access proven: $out"
           elif out=$(GH_TOKEN="$LIBRARY_TOKEN" gh api "repos/$STATE_REPO/contents/STOP" 2>&1); then
             stopped=true
           elif ! grep -q 'HTTP 404' <<<"$out"; then

@@ -1,4 +1,4 @@
-# Unit tests of tools/ (reconcile.py) on every push and pull request.
+# Unit tests of tools/ (reconcile.py, and the wake.yml Not-Aus probe with a stubbed gh) on every push and pull request.
 # Public repository: runner minutes are free. The workflow token is read-only.
 #
 # Fixture drift (FixtureSyncTests) needs a checkout of the private library. Only on a

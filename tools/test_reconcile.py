@@ -181,15 +181,43 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [])
 
     def test_agent_issue_with_invalid_gate_is_handled_like_money(self):
-        for gate in ("", "_No response_", "maybe"):
+        # never lifted to go (money fail-safe), but one comment asks the dot to fix it
+        ask = ("comment", reconcile.GATE_COMMENT.format(problem="empty or invalid"))
+        for gate in ("", "_No response_", "maybe", "noen"):
             text = body(created_by="agent", type_="chore", **{"Owner gate": gate})
             actions, notes = self.plan(issue(21, ["chore"], text=text))
-            self.assertEqual(actions, [("add", "clarify")], gate)
+            self.assertEqual(actions, [("add", "clarify"), ask], gate)
             self.assertTrue(any(n.startswith("VIOLATION") for n in notes))
             actions, _ = self.plan(issue(22, ["clarify", "chore"], text=text))
-            self.assertEqual(actions, [], gate)
+            self.assertEqual(actions, [ask], gate)
             actions, _ = self.plan(issue(22, ["go", "chore"], text=text))
-            self.assertEqual(actions, [("remove", "go"), ("add", "clarify")], gate)
+            self.assertEqual(actions, [("remove", "go"), ("add", "clarify"), ask], gate)
+            actions, _ = self.plan(issue(22, ["done", "chore"], text=text))
+            self.assertEqual(actions, [], gate)
+
+    def test_owner_gate_comment_is_posted_once(self):
+        text = body(created_by="agent", type_="chore", **{"Owner gate": "noen"})
+        earlier = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=3,
+                           text=reconcile.GATE_COMMENT.format(problem="empty or invalid"))]
+        actions, notes = reconcile.plan_issue(issue(24, ["clarify", "chore"], text=text),
+                                              lambda: [], lambda: earlier)
+        self.assertEqual(actions, [])
+        self.assertTrue(any(n.startswith("VIOLATION") for n in notes))
+
+    def test_owner_gate_comment_is_no_owner_approval(self):
+        # posted with the owner's token: carries the reconciler marker
+        self.assertIn(reconcile.RECONCILER_MARKER, reconcile.GATE_COMMENT)
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        own = reconcile.GATE_COMMENT.format(problem="empty or invalid")
+        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77, text=own)]
+        actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_fixed_gate_then_follows_normal_flow(self):
+        # after the dot set a valid value the issue is lifted, no further comment
+        text = body(created_by="agent", type_="chore", **{"Owner gate": "none"})
+        actions, _ = self.plan(issue(25, ["clarify", "chore"], text=text))
+        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
 
     def test_reconciler_never_sets_done_verified_or_archived(self):
         for gate in ("none", "pilot", "money", "publication", "rights"):
@@ -207,14 +235,16 @@ class PlanTests(unittest.TestCase):
             "pilot": {None: "go", "clarify": "go"},
             "money": {None: "clarify", "go": "clarify"},
             "publication": {None: "clarify", "go": "clarify"},
-            # rights on a work item (not the collection issue) counts as none
-            "rights": {None: "go", "clarify": "go"},
+            # rights on a work item (not the collection issue) counts as none, but an
+            # issue already in clarify (no GO yet) stays there
+            "rights": {None: "go"},
         }
         for gate, rules in moved.items():
             for status in [None] + reconcile.STATUS:
                 labels = ([status] if status else []) + ["bug"]
                 text = body(created_by="agent", type_="bug", **{"Owner gate": gate})
                 actions, _ = self.plan(issue(30, labels, text=text))
+                actions = [a for a in actions if a[0] != "comment"]
                 target = rules.get(status, status)
                 expected = []
                 if status and target != status:
@@ -347,10 +377,14 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [])
 
     def test_rights_gate_on_work_item_is_misuse_and_never_blocks(self):
-        # probe P1 (13-audit-4 A4-1): feature work item, gate rights, by the agent account
+        # probe P1 (13-audit-4 A4-1): feature work item, gate rights, by the agent account.
+        # 5-audit-3 M2: in clarify (no GO yet) it is not lifted; one comment asks the dot
+        # to fix the field (a rights issue with a wrong title is never lifted to go).
         text = body(created_by="agent", type_="feature", **{"Owner gate": "rights"})
+        ask = ("comment", reconcile.GATE_COMMENT.format(
+            problem="rights on an issue not titled \"Rights collection\""))
         for labels, expected in ((["go", "feature"], []),
-                                 (["clarify", "feature"], [("remove", "clarify"), ("add", "go")]),
+                                 (["clarify", "feature"], [ask]),
                                  (["feature"], [("add", "go")])):
             actions, notes = self.plan(issue(41, labels, text=text, author="perpetua-git"))
             self.assertEqual(actions, expected, labels)
@@ -420,6 +454,15 @@ class PlanTests(unittest.TestCase):
 
 
 class RunTests(unittest.TestCase):
+    def test_invalid_gate_run_posts_one_comment_and_no_go(self):
+        text = body(created_by="agent", type_="chore", **{"Owner gate": ""})
+        api = FakeApi([issue(26, ["clarify", "chore"], text=text)])
+        reconcile.run(api, out=lambda s: None)
+        posted = [c for c in api.calls if c[0] == "comment"]
+        self.assertEqual(len(posted), 1)
+        self.assertIn(reconcile.GATE_MARKER, posted[0][2])
+        self.assertFalse([c for c in api.calls if c[0] == "add"])
+
     def test_dry_run_writes_nothing(self):
         api = FakeApi([issue(4, ["chore"], text=body(created_by="agent", type_="chore"))])
         reconcile.run(api, dry_run=True, out=lambda s: None)
