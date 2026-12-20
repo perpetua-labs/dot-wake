@@ -3,14 +3,14 @@
 # Every recorded wake updates state/last-wake.json (timestamp + counter); that commit
 # also keeps the repository active so GitHub never disables the schedule.
 #
-# Scheduled and comment-triggered runs only execute while the repository is public
-# (free runner minutes). In a private repository they are skipped and cost nothing;
-# workflow_dispatch always runs, for manual tests.
+# The repository stays private (a locked PR would block the bot's own wake comment, see
+# README). Every run bills at least one runner minute, so the schedule is hourly
+# (about 720 of the 2,000 free minutes a month); minute 17 avoids the top-of-hour queue.
 name: wake
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "17 * * * *"
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -38,11 +38,10 @@ jobs:
   wake:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event.repository.private == false &&
-       (github.event_name == 'schedule' ||
-        (github.event_name == 'issue_comment' &&
-         github.event.issue.number == 1 &&
-         github.event.comment.body == 'wake')))
+      github.event_name == 'schedule' ||
+      (github.event_name == 'issue_comment' &&
+       github.event.issue.number == 1 &&
+       github.event.comment.body == 'wake')
     runs-on: ubuntu-latest
     timeout-minutes: 3
     env:
