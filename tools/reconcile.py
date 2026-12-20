@@ -54,14 +54,15 @@ RECONCILER_MARKER = "<!-- reconciler -->"
 RAW_COMMENT = (
     "Reconciler: removed status label(s) {labels} - this issue is not formatted yet "
     "(docs/work-system.md, raw issues carry no status label). The formatting agent "
-    "treats a status label set by Marcel as his intent and sets it again after formatting.\n\n"
+    "treats a status label set by the owner as the owner's intent and sets it again after "
+    "formatting.\n\n"
     + RECONCILER_MARKER
 )
-# Posted once per issue (the second marker prevents repeats) when an agent issue
-# cannot leave clarify because of its Owner gate field (an empty or invalid value).
-# A misused rights gate gets no comment: it is handled like none. The comment changes
-# updated_at, so the dot re-evaluates the issue on its next run and fixes the field
-# (library docs/work-system.md, Owner gate field).
+# Posted once per issue (the second marker prevents repeats) when an agent issue is held
+# because of its Owner gate field: an empty or invalid value, or a rights gate on a work
+# item, which is held like an invalid value too (V20). The comment changes updated_at, so
+# the dot re-evaluates the issue on its next run and fixes the field (library
+# docs/work-system.md, Owner gate field).
 GATE_MARKER = "<!-- reconciler:owner-gate -->"
 GATE_COMMENT = (
     "Reconciler: the Owner gate field of this agent issue is {problem}, so it is not "
@@ -70,13 +71,13 @@ GATE_COMMENT = (
     "flow follows (docs/work-system.md).\n\n" + GATE_MARKER + "\n" + RECONCILER_MARKER
 )
 # Posted once per issue (marker) when a go at a money or publication gate is reset and
-# the newest go label carries an owner login: Marcel may have set it, but the reconciler
+# the newest go label carries an owner login: the owner may have set it, but the reconciler
 # (owner token) and the setup tooling label under the same login, so a label proves
 # nothing (5-audit-6 B1).
 APPROVAL_MARKER = "<!-- reconciler:owner-approval -->"
 APPROVAL_COMMENT = (
     "Reconciler: go removed. The Owner gate is {gate}, and a go label is no approval "
-    "there (automation labels under the owner login too). Marcel: approve in a comment; "
+    "there (automation labels under the owner login too). The owner approves in a comment; "
     "the dot judges it and writes the line `Owner approval: {gate} <comment URL>`, then "
     "sets go (docs/work-system.md, GO).\n\n" + APPROVAL_MARKER + "\n" + RECONCILER_MARKER
 )
@@ -142,6 +143,8 @@ def created_by_agent(sections):
     return sections.get("Created by", "").strip().lower().startswith("agent")
 
 
+# Default: the owner login. Moving it to a repository variable needs an owner step
+# (credo item 16), so the default stays for now.
 OWNER_LOGINS = tuple(o.strip() for o in os.environ.get(
     "OWNER_LOGINS", "Marcel-Bich").split(",") if o.strip())
 
@@ -157,13 +160,13 @@ def is_agent_issue(issue, sections):
     owner login, so for its issues only the field counts; therefore the money and
     publication gates do not depend on this test and hold on every issue (5-audit-6 m3).
     Lifting to go uses created_by_agent() only, so an issue the agent account opened
-    for Marcel is not lifted without his GO."""
+    for the owner is not lifted without the owner's GO."""
     author = (issue.get("user") or {}).get("login")
     return created_by_agent(sections) or not is_owner(author)
 
 
 # Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
-# verified), so a pilot issue may be built. money and publication wait for Marcel.
+# verified), so a pilot issue may be built. money and publication wait for the owner.
 # rights waits only on the rights collection issue, never on a work item.
 # An invalid or empty value is reported and handled like money (fail-safe:
 # never lifted to go); an agent issue gets one GATE_COMMENT so the dot fixes it.
@@ -174,7 +177,7 @@ def is_agent_issue(issue, sections):
 # A formatted owner issue without status goes to clarify once, so the dot judges
 # it for GO (5-audit-5 M1). The form field clarify_owner is informational only:
 # the reconciler ignores it; the only waits are the Owner gate values (Q11).
-# A go at a waiting gate (any issue, any author) stays only with Marcel's approval
+# A go at a waiting gate (any issue, any author) stays only with the owner's approval
 # for exactly that gate value (owner_approved_go); otherwise it goes back to clarify,
 # also when the gate changed after the go (5-audit-6 B1). The approval must also
 # postdate the last change of the gate into its current value (gate_since, from the
@@ -224,15 +227,18 @@ def _gate_of(text):
 
 
 def gate_since(edits, body, created_at, gate):
-    """ISO time of the last change of the Owner gate into `gate`, or None.
+    """ISO time the Owner gate got its current value `gate`, or None (fail closed).
 
     edits: the body edits of the issue (GitHub userContentEdits: editedAt, diff). The
     diff is the full body after that edit (checked against library: the newest diff is
-    the current body). The gate before the first recorded edit is not recorded; it is
-    taken as unchanged since created_at, because the approval line itself is usually
-    the first edit. None (fail closed) when an edit has no time or text, or when the
-    history does not end at the current body (an edit ran in between; the next run
-    reads it again).
+    the current body). The time is, in this order (V26, 5-audit-8 A8-2):
+    - the last recorded change into `gate` (the previous recorded body had another value);
+    - else the first recorded edit: the body before it is not recorded, so it may have
+      set the gate; this also applies when that edit only wrote the approval line, so an
+      approval cited before it is discarded (fail safe, Owner decision open);
+    - else created_at (no body edit).
+    None when an edit has no time or text, or when the history does not end at the
+    current body (an edit ran in between; the next run reads it again).
     """
     ordered = sorted(edits, key=lambda e: e.get("editedAt") or "")
     if any(not e.get("editedAt") or not isinstance(e.get("diff"), str) for e in ordered):
@@ -243,23 +249,23 @@ def gate_since(edits, body, created_at, gate):
     since, prev = created_at or "", None
     for i, (edit, text) in enumerate(zip(ordered, texts)):
         value = _gate_of(text)
-        if i and value == gate and prev != gate:
+        if i == 0 or (value == gate and prev != gate):
             since = edit["editedAt"]
         prev = value
     return since
 
 
 def owner_approved_go(body, gate, events, comments_fn, since_fn, owners=OWNER_LOGINS):
-    """True when the newest `go` at a money or publication gate carries Marcel's
+    """True when the newest `go` at a money or publication gate carries the owner's
     approval for exactly that gate: the body has a line
-    `Owner approval: <gate> <comment URL>` (the agent judges his text, A6 a, and
+    `Owner approval: <gate> <comment URL>` (the agent judges the comment, A6 a, and
     writes the line) with gate equal to the current field value. The cited comment
     must exist on this issue, be by an owner login, not be a reconciler comment
     (marker), predate the go and be newer than the last change of the gate into its
     current value (since_fn, see gate_since; None means unknown, not approved). A go
     label never counts, whoever set it: the reconciler (owner token), the setup tooling
-    and Marcel all label under the owner login (5-audit-6 B1). The comment text is not
-    read here."""
+    and the owner all label under the owner login (5-audit-6 B1). The comment text is
+    not read here."""
     if gate not in GATES_APPROVABLE:
         return False
     last = newest_go(events)
@@ -375,7 +381,7 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None,
             notes.append("agent issue at %s gate without status -> clarify" % label)
         else:
             # owner issue in the form without status (the form sets none): clarify
-            # once, so the dot judges Marcel's text for GO (state README step 6 b)
+            # once, so the dot judges the owner's text for GO (state README step 6 b)
             target = "clarify"
             notes.append("formatted owner issue without status -> clarify (GO judgement)")
     elif current == "clarify" and agent and not waiting:

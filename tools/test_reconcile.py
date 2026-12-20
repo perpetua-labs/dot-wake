@@ -8,10 +8,14 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Owner role in the fixtures: a placeholder login. reconcile reads OWNER_LOGINS at
+# import time, so it is set before the import.
+OWNER = "owner-login"
+os.environ["OWNER_LOGINS"] = OWNER
 import reconcile  # noqa: E402
 
 
-def body(created_by="Marcel", type_="feature", priority="normal", **extra):
+def body(created_by="owner", type_="feature", priority="normal", **extra):
     fields = [
         ("Requirement (verbatim)", "secret owner text"),
         ("Success Criteria (= DoD)", "- [ ] x"),
@@ -29,7 +33,7 @@ def body(created_by="Marcel", type_="feature", priority="normal", **extra):
     return "\n\n".join("### %s\n\n%s" % (k, extra.get(k, v)) for k, v in fields)
 
 
-def issue(number, labels=(), text=None, pr=False, author="Marcel-Bich", title=None):
+def issue(number, labels=(), text=None, pr=False, author=OWNER, title=None):
     item = {"number": number, "title": title or "TITLE-%d" % number,
             "labels": [{"name": n} for n in labels],
             "user": {"login": author},
@@ -202,7 +206,7 @@ class PlanTests(unittest.TestCase):
 
     def test_owner_gate_comment_is_posted_once(self):
         text = body(created_by="agent", type_="chore", **{"Owner gate": "noen"})
-        earlier = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=3,
+        earlier = [comment(OWNER, "2026-12-20T10:00:00Z", cid=3,
                            text=reconcile.GATE_COMMENT.format(problem="empty or invalid"))]
         actions, notes = reconcile.plan_issue(issue(24, ["clarify", "chore"], text=text),
                                               lambda: [], lambda: earlier)
@@ -214,7 +218,7 @@ class PlanTests(unittest.TestCase):
         self.assertIn(reconcile.RECONCILER_MARKER, reconcile.GATE_COMMENT)
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
         own = reconcile.GATE_COMMENT.format(problem="empty or invalid")
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77, text=own)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77, text=own)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
@@ -259,15 +263,15 @@ class PlanTests(unittest.TestCase):
 
     def test_owner_issue_go_at_gate_needs_the_approval_line(self):
         # 5-audit-6 B1/m3: the money and publication gates hold on every issue, whoever
-        # wrote it; Marcel's approval is the line bound to the gate, never a label
+        # wrote it; the owner's approval is the line bound to the gate, never a label
         for gate in ("money", "publication"):
-            text = body(created_by="Marcel", type_="bug", **{"Owner gate": gate})
+            text = body(created_by="owner", type_="bug", **{"Owner gate": gate})
             actions, _ = self.plan(issue(31, ["go", "bug"], text=text))
             self.assertEqual(actions, [("remove", "go"), ("add", "clarify")], gate)
             ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-            co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+            co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
             actions, _ = reconcile.plan_issue(
-                issue(31, ["go", "bug"], text=self.with_approval(77, gate, "Marcel")),
+                issue(31, ["go", "bug"], text=self.with_approval(77, gate, "owner")),
                 lambda: ev, lambda: co)
             self.assertEqual(actions, [], gate)
 
@@ -287,16 +291,16 @@ class PlanTests(unittest.TestCase):
     HINT = ("comment", reconcile.APPROVAL_COMMENT.format(gate="money"))
 
     def test_go_label_by_owner_login_is_no_approval(self):
-        # 5-audit-6 B1: reconciler, setup tooling and Marcel all label under the owner
+        # 5-audit-6 B1: reconciler, setup tooling and the owner all label under the owner
         # login, so the label proves nothing; one hint comment explains the way
-        ev = [labeled("go", "2026-12-20T10:00:00Z", "Marcel-Bich")]
+        ev = [labeled("go", "2026-12-20T10:00:00Z", OWNER)]
         actions, notes = self.plan_go_at_gate(ev, [])
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify"), self.HINT])
         self.assertFalse(any("approved by owner" in n for n in notes))
 
     def test_approval_hint_is_posted_once(self):
-        ev = [labeled("go", "2026-12-20T10:00:00Z", "Marcel-Bich")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:05:00Z", cid=9,
+        ev = [labeled("go", "2026-12-20T10:00:00Z", OWNER)]
+        co = [comment(OWNER, "2026-12-20T10:05:00Z", cid=9,
                       text=reconcile.APPROVAL_COMMENT.format(gate="money"))]
         actions, _ = self.plan_go_at_gate(ev, co)
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
@@ -304,7 +308,7 @@ class PlanTests(unittest.TestCase):
     def test_approval_hint_is_no_approval(self):
         self.assertIn(reconcile.RECONCILER_MARKER, reconcile.APPROVAL_COMMENT)
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77,
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77,
                       text=reconcile.APPROVAL_COMMENT.format(gate="money"))]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
@@ -312,7 +316,7 @@ class PlanTests(unittest.TestCase):
     def test_probe_s1_automatic_go_then_waiting_gate_goes_back(self):
         # probe S1/S1b/S1c: the reconciler lifted the issue at gate none (label under the
         # owner PAT); the gate is then money, publication or empty -> back to clarify
-        ev = [labeled("go", "2026-12-20T10:00:00Z", "Marcel-Bich")]
+        ev = [labeled("go", "2026-12-20T10:00:00Z", OWNER)]
         for gate in ("money", "publication"):
             actions, _ = self.plan_go_at_gate(ev, [], gate=gate)
             hint = ("comment", reconcile.APPROVAL_COMMENT.format(gate=gate))
@@ -330,7 +334,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [("comment", reconcile.GATE_COMMENT.format(
             problem="empty or invalid"))])
         t1 = body(created_by="agent", type_="feature", **{"Owner gate": "money"})
-        for actor in ("Marcel-Bich", "perpetua-git"):
+        for actor in (OWNER, "perpetua-git"):
             ev = [labeled("go", "2026-12-20T10:00:00Z", actor)]
             actions, _ = reconcile.plan_issue(
                 issue(52, ["go", "feature"], text=t1, author="perpetua-git"),
@@ -340,7 +344,7 @@ class PlanTests(unittest.TestCase):
     def test_gate_change_after_owner_approval(self):
         # the approval is bound to the gate value it names
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77, "money"))
         self.assertEqual(actions, [])
         # gate changed to publication: the money approval does not cover it
@@ -360,7 +364,7 @@ class PlanTests(unittest.TestCase):
 
     def test_approval_line_without_gate_is_no_approval(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         text = body(created_by="agent", type_="bug", **{"Owner gate": "money"})
         text += "\n\nOwner approval: " + self.APPROVAL_URL % 77 + "\n"
         actions, _ = self.plan_go_at_gate(ev, co, text=text)
@@ -368,7 +372,7 @@ class PlanTests(unittest.TestCase):
 
     def test_approval_gate_word_is_case_insensitive(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         text = self.with_approval(77, "money", line_gate="Money")
         actions, _ = self.plan_go_at_gate(ev, co, text=text)
         self.assertEqual(actions, [])
@@ -376,13 +380,13 @@ class PlanTests(unittest.TestCase):
     def test_unrelated_owner_comment_does_not_approve_go(self):
         # probe C: an owner comment before the agent's go, without an approval line
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=5)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=5)]
         actions, _ = self.plan_go_at_gate(ev, co, gate="publication")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_valid_approval_line_keeps_go(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         actions, notes = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [])
         self.assertTrue(any("approved by owner" in n for n in notes))
@@ -397,64 +401,64 @@ class PlanTests(unittest.TestCase):
         # the reconciler posts with the owner's token: its own comment is no approval
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
         own = reconcile.RAW_COMMENT.format(labels="go")
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77, text=own)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77, text=own)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_approval_comment_newer_than_go_goes_back(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T12:00:00Z", cid=77)]
+        co = [comment(OWNER, "2026-12-20T12:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_approval_line_to_missing_comment_goes_back(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(99))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_go_at_gate_set_by_agent_without_owner_goes_back(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
         for co in ([], [comment("perpetua-git", "2026-12-20T10:00:00Z")],
-                   [comment("Marcel-Bich", "2026-12-20T12:00:00Z")]):  # owner comment after go
+                   [comment(OWNER, "2026-12-20T12:00:00Z")]):  # owner comment after go
             actions, _ = self.plan_go_at_gate(ev, co)
             self.assertEqual(actions, [("remove", "go"), ("add", "clarify")], co)
 
     def test_go_at_gate_newest_go_by_agent_counts(self):
-        ev = [labeled("go", "2026-12-20T09:00:00Z", "Marcel-Bich"),
+        ev = [labeled("go", "2026-12-20T09:00:00Z", OWNER),
               labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
         actions, _ = self.plan_go_at_gate(ev, [])
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_go_at_gate_without_events_goes_back(self):
-        actions, _ = self.plan_go_at_gate([], [comment("Marcel-Bich", "2026-12-20T10:00:00Z")])
+        actions, _ = self.plan_go_at_gate([], [comment(OWNER, "2026-12-20T10:00:00Z")])
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_agent_go_on_owner_authored_issue_with_agent_field_is_gated(self):
-        # probe I: the field says Marcel, the author is the agent account -> agent issue
+        # probe I: the field says owner, the author is the agent account -> agent issue
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        actions, _ = self.plan_go_at_gate(ev, [], created_by="Marcel")
+        actions, _ = self.plan_go_at_gate(ev, [], created_by="owner")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_owner_authored_issue_go_at_gate_is_gated_too(self):
         # 5-audit-6 m3: author and field do not exempt an issue from money/publication
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        actions, _ = self.plan_go_at_gate(ev, [], author="Marcel-Bich", created_by="Marcel")
+        actions, _ = self.plan_go_at_gate(ev, [], author=OWNER, created_by="owner")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_missing_author_counts_as_agent(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        actions, _ = self.plan_go_at_gate(ev, [], author=None, created_by="Marcel")
+        actions, _ = self.plan_go_at_gate(ev, [], author=None, created_by="owner")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_owner_login_is_case_insensitive(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("marcel-bich", "2026-12-20T10:00:00Z", cid=77)]
+        co = [comment(OWNER.upper(), "2026-12-20T10:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [])
 
     def test_rights_collection_issue_stays_in_clarify(self):
-        # only Marcel resolves the rights collection issue; agents never lift it to go
+        # only the owner resolves the rights collection issue; agents never lift it to go
         text = body(created_by="agent", type_="chore", **{"Owner gate": "rights"})
         for title in ("Rights collection", " rights COLLECTION "):
             for labels, expected in ((["chore"], [("add", "clarify")]),
@@ -467,11 +471,11 @@ class PlanTests(unittest.TestCase):
 
     def test_rights_collection_issue_never_stays_in_go(self):
         # 5-audit-6 m5: the collection issue is never built (state README step 7), so a
-        # go there is reset whoever set it; Marcel resolves its rows by comment
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "Marcel-Bich")]
+        # go there is reset whoever set it; the owner resolves its rows by comment
+        ev = [labeled("go", "2026-12-20T11:00:00Z", OWNER)]
         text = body(created_by="agent", type_="chore", **{"Owner gate": "rights"})
         text += "\n\nOwner approval: rights " + self.APPROVAL_URL % 77 + "\n"
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         actions, _ = reconcile.plan_issue(
             issue(32, ["go", "chore"], text=text, author="perpetua-git",
                   title="Rights collection"), lambda: ev, lambda: co)
@@ -514,17 +518,17 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [])
 
     def test_rights_misuse_on_owner_issue_is_held_without_comment(self):
-        # Marcel's own work item with rights: held in clarify or go, no comment (only
+        # The owner's own work item with rights: held in clarify or go, no comment (only
         # agent issues get the GATE_COMMENT), VIOLATION note stays
-        text = body(created_by="Marcel", type_="feature", **{"Owner gate": "rights"})
-        actions, notes = self.plan(issue(44, ["go", "feature"], text=text, author="Marcel-Bich"))
+        text = body(created_by="owner", type_="feature", **{"Owner gate": "rights"})
+        actions, notes = self.plan(issue(44, ["go", "feature"], text=text, author=OWNER))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
         self.assertTrue(any(n.startswith("VIOLATION Owner gate rights") for n in notes))
 
     def test_approval_line_with_crlf_keeps_go(self):
         # body saved with Windows line endings (13-audit-4 A4-3)
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=78)]
+        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=78)]
         text = self.with_approval(78).replace("\n", "\r\n")
         self.assertTrue(reconcile.is_formatted(reconcile.parse_sections(text)))
         actions, notes = self.plan_go_at_gate(ev, co, text=text)
@@ -532,8 +536,8 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(any("approved by owner" in n for n in notes))
 
     def test_owner_field_issue_from_agent_account_is_not_lifted(self):
-        # the agent account opened it for Marcel: gate none is no gate, so it needs his GO
-        text = body(created_by="Marcel", type_="feature")
+        # the agent account opened it for the owner: gate none is no gate, so it needs his GO
+        text = body(created_by="owner", type_="feature")
         actions, _ = self.plan(issue(42, ["clarify", "feature"], text=text, author="perpetua-git"))
         self.assertEqual(actions, [])
         # without status it goes to clarify once (5-audit-5 M1), never to go
@@ -554,10 +558,10 @@ class PlanTests(unittest.TestCase):
         actions, _ = self.plan(issue(7, ["clarify", "feature"]))
         self.assertEqual(actions, [])
         for gate in ("money", "publication", "pilot"):
-            text = body(created_by="Marcel", type_="feature", **{"Owner gate": gate})
+            text = body(created_by="owner", type_="feature", **{"Owner gate": gate})
             actions, _ = self.plan(issue(8, ["feature"], text=text))
             self.assertEqual(actions, [("add", "clarify")], gate)
-        # Marcel's own label is never overridden
+        # The owner's own label is never overridden
         actions, _ = self.plan(issue(9, ["go", "feature"]))
         self.assertEqual(actions, [])
 
@@ -597,7 +601,7 @@ class PlanTests(unittest.TestCase):
 
     def test_duplicate_section_first_wins_and_unknown_names_stay_out_of_logs(self):
         text = body(created_by="agent", type_="feature")
-        text += ("\n\n### Created by\n\nMarcel\n\n### secret heading\n\nx"
+        text += ("\n\n### Created by\n\nowner\n\n### secret heading\n\nx"
                  "\n\n### secret heading\n\ny\n")
         sections = reconcile.parse_sections(text)
         self.assertEqual(sections["Created by"], "agent")
@@ -659,42 +663,43 @@ class GateHistoryTests(unittest.TestCase):
                  edit("10:30", self.text("none", 77)),
                  edit("11:30", self.text("money", 77))]
         events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
-        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), self.BACK)
 
     def test_money_none_money_new_approval_counts(self):
-        # Marcel comments again at 11:45, the dot cites it at 11:50, the go is set at 12:00
+        # the owner comments again at 11:45, the dot cites it at 11:50, the go is set at 12:00
         edits = [edit("10:05", self.text("money", 77)),
                  edit("10:30", self.text("none", 77)),
                  edit("11:30", self.text("money", 77)),
                  edit("11:50", self.text("money", 78))]
         events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git"),
                   labeled("go", "2026-12-20T12:00:00Z", "perpetua-git")]
-        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77),
-                    comment("Marcel-Bich", "2026-12-20T11:45:00Z", cid=78)]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77),
+                    comment(OWNER, "2026-12-20T11:45:00Z", cid=78)]
         self.assertEqual(self.plan(self.text("money", 78), edits, events, comments), [])
         # the old comment cited again after the new gate change is still no approval
         again = edits + [edit("12:10", self.text("money", 77))]
         self.assertEqual(self.plan(self.text("money", 77), again, events, comments), self.BACK)
 
-    def test_approval_line_written_as_first_recorded_edit_counts(self):
-        # agent issue created with money, Marcel approves, the dot writes the line (the
-        # first recorded edit) and sets go: the gate did not change, so the approval holds
+    def test_approval_line_written_as_first_recorded_edit_is_fail_safe(self):
+        # V26 (5-audit-8 A8-2): the first recorded edit may have set the gate, its predecessor
+        # is not recorded, so an approval before it is discarded, even when that edit only
+        # wrote the line. Trade-off recorded in the item, Owner decision open.
         edits = [edit("10:05", self.text("money", 77))]
         events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
-        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
-        self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), [])
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
+        self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), self.BACK)
 
     def test_history_not_ending_at_current_body_fails_closed(self):
         edits = [edit("10:05", self.text("money", 77))]
         events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
-        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         current = self.text("money", 77) + "\nedited after the read\n"
         self.assertEqual(self.plan(current, edits, events, comments), self.BACK)
 
     def test_edit_without_time_or_text_fails_closed(self):
         events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
-        comments = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         for bad in ({"editedAt": None, "diff": self.text("money", 77)},
                     {"editedAt": "2026-12-20T10:05:00Z", "diff": None}):
             self.assertEqual(self.plan(self.text("money", 77), [bad], events, comments),
@@ -706,9 +711,11 @@ class GateHistoryTests(unittest.TestCase):
         cycle = [edit("10:30", self.text("none", 77)), edit("11:30", text)]
         self.assertEqual(reconcile.gate_since(cycle, text, self.CREATED, "money"),
                          "2026-12-20T11:30:00Z")
-        # an edit that keeps the gate does not move the time
+        # an edit that keeps the gate does not move the time; the first recorded edit is the
+        # gate time when nothing changed later (V26), not the creation
         kept = [edit("10:30", self.text("money", 77)), edit("11:00", text)]
-        self.assertEqual(reconcile.gate_since(kept, text, self.CREATED, "money"), self.CREATED)
+        self.assertEqual(reconcile.gate_since(kept, text, self.CREATED, "money"),
+                         "2026-12-20T10:30:00Z")
         # CRLF in the stored text does not matter
         crlf = [edit("10:30", self.text("none", 77).replace("\n", "\r\n")), edit("11:30", text)]
         self.assertEqual(reconcile.gate_since(crlf, text, self.CREATED, "money"),
@@ -728,6 +735,71 @@ class GateHistoryTests(unittest.TestCase):
         self.assertIn(("edits", 50), api.calls)
         # no owner comment on the issue in this fake: the go is not approved
         self.assertIn(("remove", 50, "go"), api.calls)
+
+
+class GateTimeTests(unittest.TestCase):
+    """V26 (5-audit-8 A8-2): the gate time is the last recorded change of the Owner gate
+    into its current value; without one, the first recorded body edit (the body before it
+    is not recorded, so it may have set the gate); without edits, the issue creation.
+    An approval must be newer than that time."""
+
+    URL = "https://github.com/perpetua-labs/library/issues/32#issuecomment-%d"
+    CREATED = "2026-12-20T09:00:00Z"
+    BACK = [("remove", "go"), ("add", "clarify")]
+
+    def gate_text(self, gate):
+        return body(created_by="agent", type_="bug", **{"Owner gate": gate})
+
+    def line_text(self, gate, cid):
+        return self.gate_text(gate) + "\n\nOwner approval: %s %s\n" % (gate, self.URL % cid)
+
+    def plan(self, text, edits, events, comments):
+        iss = issue(32, ["go", "bug"], text=text, author="perpetua-git")
+        iss["created_at"] = self.CREATED
+        actions, _ = reconcile.plan_issue(iss, lambda: events, lambda: comments,
+                                          edits_fn=lambda: edits)
+        return actions
+
+    def test_last_recorded_change_is_the_gate_time(self):
+        edits = [edit("10:05", self.gate_text("money")), edit("10:30", self.gate_text("none")),
+                 edit("11:30", self.gate_text("money"))]
+        self.assertEqual(reconcile.gate_since(edits, self.gate_text("money"), self.CREATED,
+                                              "money"), "2026-12-20T11:30:00Z")
+
+    def test_without_recorded_change_the_first_edit_is_the_gate_time(self):
+        edits = [edit("10:05", self.gate_text("money")), edit("10:40", self.gate_text("money")),
+                 edit("11:00", self.gate_text("money"))]
+        self.assertEqual(reconcile.gate_since(edits, self.gate_text("money"), self.CREATED,
+                                              "money"), "2026-12-20T10:05:00Z")
+
+    def test_without_body_edits_the_creation_is_the_gate_time(self):
+        self.assertEqual(reconcile.gate_since([], self.gate_text("money"), self.CREATED,
+                                              "money"), self.CREATED)
+
+    def test_approval_before_the_first_edit_that_set_the_gate_is_discarded(self):
+        # raw issue, owner comments, the agent formats it (money) and then writes the line
+        edits = [edit("10:05", self.gate_text("money")), edit("10:20", self.line_text("money", 77))]
+        events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
+        comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments),
+                         self.BACK)
+
+    def test_approval_after_the_first_edit_counts(self):
+        edits = [edit("10:05", self.gate_text("money")), edit("10:20", self.line_text("money", 77))]
+        events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
+        comments = [comment(OWNER, "2026-12-20T10:10:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments), [])
+
+    def test_approval_without_body_edits_counts_after_creation(self):
+        events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
+        comments = [comment(OWNER, "2026-12-20T09:30:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), [], events, comments), [])
+
+    def test_approval_before_creation_is_not_counted(self):
+        # an approval can only exist after the issue; an older one is never a stale win
+        events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
+        comments = [comment(OWNER, "2026-12-20T08:59:00Z", cid=77)]
+        self.assertEqual(self.plan(self.line_text("money", 77), [], events, comments), self.BACK)
 
 
 class EditsReadTests(unittest.TestCase):
