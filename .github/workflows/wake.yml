@@ -44,8 +44,7 @@ jobs:
        (github.event.repository.private == false ||
         github.event.schedule == '17 * * * *')) ||
       (github.event_name == 'issue_comment' &&
-       github.event.issue.number == 1 &&
-       github.event.comment.body == 'wake')
+       github.event.issue.number == 1)
     runs-on: ubuntu-latest
     timeout-minutes: 3
     env:
