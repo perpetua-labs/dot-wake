@@ -69,6 +69,17 @@ GATE_COMMENT = (
     "on the issue titled \"Rights collection\"), judged from the issue text; the normal "
     "flow follows (docs/work-system.md).\n\n" + GATE_MARKER + "\n" + RECONCILER_MARKER
 )
+# Posted once per issue (marker) when a go at a money or publication gate is reset and
+# the newest go label carries an owner login: Marcel may have set it, but the reconciler
+# (owner token) and the setup tooling label under the same login, so a label proves
+# nothing (5-audit-6 B1).
+APPROVAL_MARKER = "<!-- reconciler:owner-approval -->"
+APPROVAL_COMMENT = (
+    "Reconciler: go removed. The Owner gate is {gate}, and a go label is no approval "
+    "there (automation labels under the owner login too). Marcel: approve in a comment; "
+    "the dot judges it and writes the line `Owner approval: {gate} <comment URL>`, then "
+    "sets go (docs/work-system.md, GO).\n\n" + APPROVAL_MARKER + "\n" + RECONCILER_MARKER
+)
 
 HEADING = re.compile(r"^#{2,3}\s+(.+?)\s*$")
 
@@ -76,23 +87,43 @@ HEADING = re.compile(r"^#{2,3}\s+(.+?)\s*$")
 # ---------------------------------------------------------------- parsing
 
 
-def parse_sections(body):
-    """Return {heading: value} for '## X' / '### X' sections of an issue body."""
-    sections = {}
+def _split_sections(body):
+    """[(heading, value)] for '## X' / '### X' sections, in body order."""
+    out = []
     current = None
     lines = []
     for line in _lf(body).splitlines():
         m = HEADING.match(line)
         if m:
             if current is not None:
-                sections[current] = _clean("\n".join(lines))
+                out.append((current, _clean("\n".join(lines))))
             current = m.group(1)
             lines = []
         elif current is not None:
             lines.append(line)
     if current is not None:
-        sections[current] = _clean("\n".join(lines))
+        out.append((current, _clean("\n".join(lines))))
+    return out
+
+
+def parse_sections(body):
+    """Return {heading: value}. A repeated heading keeps its first value (the form
+    field comes first; a later copy is pasted text, 5-audit-6 m1)."""
+    sections = {}
+    for name, value in _split_sections(body):
+        sections.setdefault(name, value)
     return sections
+
+
+# Form sections (library .github/ISSUE_TEMPLATE/item.yml); only these names are logged.
+FORM_SECTIONS = REQUIRED_SECTIONS + ["Parent", "Model tier", "ui", "clarify_owner"]
+
+
+def duplicate_sections(body):
+    """Form section names that occur more than once (other headings are never named,
+    the log is public)."""
+    names = [name for name, _ in _split_sections(body)]
+    return [name for name in FORM_SECTIONS if names.count(name) > 1]
 
 
 def _clean(text):
@@ -105,6 +136,9 @@ def is_formatted(sections):
 
 
 def created_by_agent(sections):
+    """Agent issues are lifted to go by this field alone. Q19 a names "Created by agent
+    + parent": the Parent field records the cause when there is one ("none" allowed),
+    it is no condition for go (5-audit-6 n3)."""
     return sections.get("Created by", "").strip().lower().startswith("agent")
 
 
@@ -118,10 +152,12 @@ def is_owner(login, owners=OWNER_LOGINS):
 
 
 def is_agent_issue(issue, sections):
-    """Gate applicability (money, publication, rights, invalid). The immutable author
-    (user.login) counts too: an issue not opened by an owner login is gated whatever
-    the form field says (fail-safe). Lifting to go uses created_by_agent() only, so
-    an issue the agent account opened for Marcel is not lifted without his GO."""
+    """Agent issue for the invalid-gate comment and for clarify without status. The
+    immutable author (user.login) counts too (fail-safe). Automation writes under the
+    owner login, so for its issues only the field counts; therefore the money and
+    publication gates do not depend on this test and hold on every issue (5-audit-6 m3).
+    Lifting to go uses created_by_agent() only, so an issue the agent account opened
+    for Marcel is not lifted without his GO."""
     author = (issue.get("user") or {}).get("login")
     return created_by_agent(sections) or not is_owner(author)
 
@@ -138,21 +174,34 @@ def is_agent_issue(issue, sections):
 # A formatted owner issue without status goes to clarify once, so the dot judges
 # it for GO (5-audit-5 M1). The form field clarify_owner is informational only:
 # the reconciler ignores it; the only waits are the Owner gate values (Q11).
+# A go at a waiting gate (any issue, any author) stays only with Marcel's approval
+# for exactly that gate value (owner_approved_go); otherwise it goes back to clarify,
+# also when the gate changed after the go (5-audit-6 B1). The rights collection
+# issue is never built, so it never stays in go.
 GATES_BUILDABLE = ("none", "pilot")
 GATES_WAITING = ("money", "publication", "rights")
+GATES_APPROVABLE = ("money", "publication")
 RIGHTS_TITLE = "Rights collection"
-APPROVAL_LINE = re.compile(r"^Owner approval:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
+APPROVAL_LINE = re.compile(r"^Owner approval:[ \t]*([A-Za-z]+)[ \t]+(\S+)[ \t]*$", re.MULTILINE)
 COMMENT_ID = re.compile(r"#issuecomment-(\d+)$")
 
 
-def owner_gate(sections):
-    """Normalized Owner gate field: one of the values, or None when invalid."""
+def owner_gate(sections, duplicates=()):
+    """Normalized Owner gate field: one of the values, or None when invalid
+    (a repeated Owner gate heading is invalid, 5-audit-6 m1)."""
+    if "Owner gate" in duplicates:
+        return None
     value = sections.get("Owner gate", "").strip().lower()
     return value if value in GATES_BUILDABLE + GATES_WAITING else None
 
 
-def is_rights_collection(issue):
-    return (issue.get("title") or "").strip().lower() == RIGHTS_TITLE.lower()
+def is_rights_collection(issue, collection=None):
+    """The rights collection issue: title RIGHTS_TITLE (case and outer spaces ignored).
+    collection, when known (run()), is the lowest open issue number with that title and
+    gate rights; a second one is a misuse (A6 "never a second one", 5-audit-6 n2)."""
+    if (issue.get("title") or "").strip().lower() != RIGHTS_TITLE.lower():
+        return False
+    return collection is None or issue.get("number") == collection
 
 
 def _lf(text):
@@ -160,25 +209,34 @@ def _lf(text):
     return (text or "").replace("\r\n", "\n").replace("\r", "\n")
 
 
-def owner_approved_go(body, events, comments_fn, owners=OWNER_LOGINS):
-    """True when the newest `go` on a gated issue is Marcel's: he set the label
-    himself, or the body cites his approval comment in a line
-    `Owner approval: <comment URL>` (the agent judges his text, A6 a, and writes
-    the line). The cited comment must exist on this issue, be by an owner login,
-    not be a reconciler comment (marker) and predate the go. Other owner comments
-    do not count. The comment text is not read here."""
+def newest_go(events):
+    """The newest `labeled` event for go, or None."""
     gos = [ev for ev in events
            if ev.get("event") == "labeled" and (ev.get("label") or {}).get("name") == "go"]
-    if not gos:
+    return max(gos, key=lambda ev: ev.get("created_at", "")) if gos else None
+
+
+def owner_approved_go(body, gate, events, comments_fn, owners=OWNER_LOGINS):
+    """True when the newest `go` at a money or publication gate carries Marcel's
+    approval for exactly that gate: the body has a line
+    `Owner approval: <gate> <comment URL>` (the agent judges his text, A6 a, and
+    writes the line) with gate equal to the current field value. The cited comment
+    must exist on this issue, be by an owner login, not be a reconciler comment
+    (marker) and predate the go. A go label never counts, whoever set it: the
+    reconciler (owner token), the setup tooling and Marcel all label under the owner
+    login (5-audit-6 B1). The comment text is not read here."""
+    if gate not in GATES_APPROVABLE:
         return False
-    last = max(gos, key=lambda ev: ev.get("created_at", ""))
-    if is_owner((last.get("actor") or {}).get("login"), owners):
-        return True
+    last = newest_go(events)
+    if last is None:
+        return False
     ids = set()
-    for url in APPROVAL_LINE.findall(_lf(body)):
+    for line_gate, url in APPROVAL_LINE.findall(_lf(body)):
         m = COMMENT_ID.search(url)
-        if m:
+        if m and line_gate.lower() == gate:
             ids.add(m.group(1))
+    if not ids:
+        return False
     when = last.get("created_at", "")
     for c in comments_fn():
         if (str(c.get("id")) in ids
@@ -209,13 +267,20 @@ def latest_labeled(events, candidates):
     return best[1] if best else None
 
 
-def plan_issue(issue, events_fn, comments_fn=lambda: []):
+# Several status labels without known order: the most cautious one wins, so nothing is
+# built twice or past a hold; go loses to every other status (5-audit-6 m2).
+STATUS_PRECEDENCE = ("archived", "verified", "done", "parked/hold", "future", "blocked",
+                     "clarify", "go")
+
+
+def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None):
     """Return (actions, notes) for one issue.
 
     actions: list of ("add"|"remove", label) or ("comment", text)
     notes:   short strings with label names only (safe for public logs)
     events_fn, comments_fn: callables returning the issue events / comments,
     only called when needed
+    collection: number of the rights collection issue (run()), None = by title only
     """
     labels = [lbl["name"] for lbl in issue.get("labels", [])]
     sections = parse_sections(issue.get("body"))
@@ -233,63 +298,73 @@ def plan_issue(issue, events_fn, comments_fn=lambda: []):
             notes.append("status label on raw issue removed: " + ",".join(status))
         return actions, notes
 
+    dups = duplicate_sections(issue.get("body"))
+    for name in dups:
+        notes.append("VIOLATION duplicate section: " + name)
     agent = created_by_agent(sections)  # lifts to go
-    gated = is_agent_issue(issue, sections)  # gate applicability
+    gated = is_agent_issue(issue, sections)  # invalid-gate comment, clarify without status
 
     # status: exactly one; compute the target, then diff against the labels
     current = status[0] if len(status) == 1 else None
-    resolved = True
     if len(status) > 1:
         current = latest_labeled(events_fn(), status)
         if current is None:
-            resolved = False
-            notes.append("VIOLATION several status labels, latest unknown: " + ",".join(status))
+            current = next(s for s in STATUS_PRECEDENCE if s in status)
+            notes.append("several status labels, latest unknown, kept by precedence: " + current)
         else:
             notes.append("several status labels, latest: " + current)
-    if resolved:
-        target = current
-        gate = owner_gate(sections)
-        misuse = gate == "rights" and not is_rights_collection(issue)
-        if misuse:
-            notes.append("VIOLATION Owner gate rights on a work item, handled like none")
-            gate = "none"
-        waiting = gate not in GATES_BUILDABLE  # money, publication, rights or invalid
-        label = gate or "invalid"
-        problem = None
-        if gated and gate is None:
-            notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
-            if current in (None, "clarify", "go"):
-                problem = "empty or invalid"
-        if current is None:
-            if agent and not waiting:
-                target = "go"
-                notes.append("agent issue without status -> go")
-            elif gated and waiting:
-                target = "clarify"
-                notes.append("agent issue at %s gate without status -> clarify" % label)
-            else:
-                # owner issue in the form without status (the form sets none): clarify
-                # once, so the dot judges Marcel's text for GO (state README step 6 b)
-                target = "clarify"
-                notes.append("formatted owner issue without status -> clarify (GO judgement)")
-        elif current == "clarify" and agent and not waiting:
+    target = current
+    gate = owner_gate(sections, dups)
+    misuse = gate == "rights" and not is_rights_collection(issue, collection)
+    if misuse:
+        notes.append("VIOLATION Owner gate rights on a work item, handled like none")
+        gate = "none"
+    waiting = gate not in GATES_BUILDABLE  # money, publication, rights or invalid
+    label = gate or "invalid"
+    problem = hint = None
+    if gated and gate is None:
+        notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
+        if current in (None, "clarify", "go"):
+            problem = "empty or invalid"
+    if current is None:
+        if agent and not waiting:
             target = "go"
-            notes.append("agent issue in clarify -> go")
-        elif current == "go" and gated and waiting:
-            if owner_approved_go(issue.get("body"), events_fn(), comments_fn):
-                notes.append("agent issue at %s gate in go, approved by owner" % label)
-            else:
-                target = "clarify"
-                notes.append("agent issue at %s gate in go without owner approval -> clarify"
-                             % label)
-        for name in status:
-            if name != target:
-                actions.append(("remove", name))
-        if target and target not in status:
-            actions.append(("add", target))
-        if problem and not any(GATE_MARKER in (c.get("body") or "") for c in comments_fn()):
-            actions.append(("comment", GATE_COMMENT.format(problem=problem)))
-            notes.append("owner gate comment posted (once)")
+            notes.append("agent issue without status -> go")
+        elif gated and waiting:
+            target = "clarify"
+            notes.append("agent issue at %s gate without status -> clarify" % label)
+        else:
+            # owner issue in the form without status (the form sets none): clarify
+            # once, so the dot judges Marcel's text for GO (state README step 6 b)
+            target = "clarify"
+            notes.append("formatted owner issue without status -> clarify (GO judgement)")
+    elif current == "clarify" and agent and not waiting:
+        target = "go"
+        notes.append("agent issue in clarify -> go")
+    elif current == "go" and waiting:
+        events = events_fn()
+        if owner_approved_go(issue.get("body"), gate, events, comments_fn):
+            notes.append("issue at %s gate in go, approved by owner" % label)
+        else:
+            target = "clarify"
+            notes.append("issue at %s gate in go without owner approval -> clarify" % label)
+            last = newest_go(events)
+            if (gate in GATES_APPROVABLE and last is not None
+                    and is_owner((last.get("actor") or {}).get("login"))
+                    and not any(APPROVAL_MARKER in (c.get("body") or "")
+                                for c in comments_fn())):
+                hint = APPROVAL_COMMENT.format(gate=gate)
+    for name in status:
+        if name != target:
+            actions.append(("remove", name))
+    if target and target not in status:
+        actions.append(("add", target))
+    if problem and not any(GATE_MARKER in (c.get("body") or "") for c in comments_fn()):
+        actions.append(("comment", GATE_COMMENT.format(problem=problem)))
+        notes.append("owner gate comment posted (once)")
+    if hint:
+        actions.append(("comment", hint))
+        notes.append("owner approval hint posted (once)")
 
     # type: exactly one, taken from the form field when missing
     field_type = field_choice(sections, "Type", TYPES)
@@ -475,7 +550,15 @@ def stop_check(sources, out=print):
     return "ok"
 
 
-def reconcile_issue(api, issue, dry_run, out):
+def rights_collection_number(issues):
+    """Lowest open issue number with the rights collection title and gate rights."""
+    found = [i["number"] for i in issues if is_rights_collection(i)
+             and owner_gate(parse_sections(i.get("body")), duplicate_sections(i.get("body")))
+             == "rights"]
+    return min(found) if found else None
+
+
+def reconcile_issue(api, issue, dry_run, out, collection=None):
     """Plan and apply one issue. Returns (changed 0 or 1, violations)."""
     number = issue["number"]
     cache = {}
@@ -490,7 +573,7 @@ def reconcile_issue(api, issue, dry_run, out):
             cache["co"] = api.comments(number)
         return cache["co"]
 
-    actions, notes = plan_issue(issue, events_fn, comments_fn)
+    actions, notes = plan_issue(issue, events_fn, comments_fn, collection)
     violations = 0
     for note in notes:
         out("#%d %s" % (number, note))
@@ -520,9 +603,10 @@ def run(api, dry_run=False, out=print):
     """
     issues = [i for i in api.open_issues() if "pull_request" not in i]
     changed = violations = errors = 0
+    collection = rights_collection_number(issues)
     for issue in sorted(issues, key=lambda i: i["number"]):
         try:
-            c, v = reconcile_issue(api, issue, dry_run, out)
+            c, v = reconcile_issue(api, issue, dry_run, out, collection)
         except ERRORS as exc:
             errors += 1
             out("#%d error: %s" % (issue["number"], exc))
