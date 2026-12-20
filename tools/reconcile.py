@@ -26,9 +26,10 @@ import re
 import subprocess
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 
-STATUS = ["clarify", "go", "blocked", "done", "verified", "archived", "hold", "future"]
+STATUS = ["clarify", "go", "blocked", "done", "verified", "archived", "parked/hold", "future"]
 TYPES = ["bug", "feature", "optimization", "chore", "question"]
 PRIORITIES = ["critical", "high"]
 
@@ -387,7 +388,8 @@ class HttpApi:
 
     def remove_label(self, number, name):
         try:
-            self._call("DELETE", "repos/%s/issues/%d/labels/%s" % (self.repo, number, name))
+            self._call("DELETE", "repos/%s/issues/%d/labels/%s"
+                       % (self.repo, number, urllib.parse.quote(name, safe="")))
         except ApiError as exc:
             if exc.status != 404:  # 404: label already gone, the goal is reached
                 raise
@@ -433,7 +435,8 @@ class GhApi(HttpApi):
 
     def remove_label(self, number, name):
         try:
-            self._gh(["-X", "DELETE", "repos/%s/issues/%d/labels/%s" % (self.repo, number, name)])
+            self._gh(["-X", "DELETE", "repos/%s/issues/%d/labels/%s"
+                      % (self.repo, number, urllib.parse.quote(name, safe=""))])
         except ApiError as exc:
             if exc.status != 404:  # 404: label already gone, the goal is reached
                 raise

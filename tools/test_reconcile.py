@@ -600,6 +600,22 @@ class HttpApiTests(unittest.TestCase):
         with self.assertRaises(reconcile.ApiError):
             api.remove_label(1, "go")
 
+    def test_status_parked_hold_replaces_hold(self):
+        self.assertIn("parked/hold", reconcile.STATUS)
+        self.assertNotIn("hold", reconcile.STATUS)
+        self.assertIn("future", reconcile.STATUS)
+
+    def test_remove_label_encodes_slash(self):
+        # unencoded, "parked/hold" hits a wrong path whose 404 would pass as success
+        paths = []
+        api = reconcile.HttpApi("o/r", "t")
+        api._call = lambda method, path, payload=None: paths.append(path)
+        api.remove_label(7, "parked/hold")
+        gh = reconcile.GhApi("o/r")
+        gh._gh = lambda args, payload=None, lines=False: paths.append(args[-1])
+        gh.remove_label(7, "parked/hold")
+        self.assertEqual(paths, ["repos/o/r/issues/7/labels/parked%2Fhold"] * 2)
+
     def test_network_error_becomes_api_error_without_content(self):
         import urllib.error
         import urllib.request
