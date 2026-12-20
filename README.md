@@ -7,6 +7,18 @@
 - PR #1 nicht sperren: eine Sperre blockiert auch den Kommentar des Workflows (HTTP 403, getestet 2026-12-20).
 - Manueller Start: `gh workflow run wake.yml -R perpetua-labs/dot-wake [-f force=true]`.
 
+## Not-Aus
+
+Die Datei `STOP` im Repo ist der Schalter. Sie entsteht und verschwindet nur über den Workflow `.github/workflows/kill-switch.yml` (oder per Hand im Web-Editor).
+
+- Anhalten: GitHub, Reiter Actions, Workflow `kill-switch`, Run workflow, Aktion `stop`. Dasselbe in der GitHub-App über Actions (dort noch nicht getestet; fehlt der Knopf, Web-Editor oder Actions im Browser nutzen).
+- Weiterlaufen: derselbe Weg mit Aktion `resume`.
+- Fallback c: im Web-Editor die Datei `STOP` anlegen (Inhalt egal) bzw. löschen. Der Workflow braucht dafür nichts.
+- Was bei `STOP` passiert: Der Dot beendet bei jedem Lauf zuerst seine laufenden Agenten und Codex-Aufgaben, danach sich selbst. Der Wecker weckt nicht: `wake.yml` postet bei Zeitplan und manuellem Start keinen Kommentar und schreibt `stopped` ins Log. Kommentare auf PR #1 werden wie bisher aufgezeichnet; der Dot startet dadurch nur, um `STOP` zu sehen, und endet sofort.
+- Weiterlaufen: Nach dem Entfernen von `STOP` läuft alles wieder automatisch an, der Wecker eingeschlossen. Es ist kein weiterer Schritt nötig.
+- Beide Aktionen sind idempotent: `stop` bei vorhandenem `STOP` und `resume` ohne `STOP` tun nichts und melden Erfolg.
+- Hinweis: In öffentlichen Repos deaktiviert GitHub Zeitpläne nach 60 Tagen ohne Aktivität. Während eines Stopps gibt es keine Wake-Commits. Bei einem Stopp über 60 Tage Zeitplan in Actions wieder einschalten.
+
 ## Interaktionssperre erneuern
 
 Fremde sind per GitHub-Interaktionssperre "nur Mitarbeiter" ausgesperrt (keine Kommentare, Issues, PRs). GitHub erlaubt höchstens 6 Monate.

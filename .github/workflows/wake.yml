@@ -6,6 +6,9 @@
 # The repository is public, so runner minutes are free and the check runs every 10 min.
 # Safety net: should the repository ever become private again, only the hourly
 # schedule (minute 17) runs, about 720 of the 2,000 free minutes a month.
+#
+# Not-Aus: while a STOP file exists (set by kill-switch.yml), schedule and manual wakes
+# post no comment and log "stopped". PR comments are recorded as before.
 name: wake
 # schedule re-registered 2026-12-20 after the visibility change
 
@@ -58,6 +61,22 @@ jobs:
           set -euo pipefail
           now=$(date -u +%s)
           now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # Not-Aus: a STOP file blocks schedule and manual wakes. An unreadable STOP
+          # state fails closed for those; PR comments are never blocked here.
+          stopped=false
+          if out=$(gh api "repos/$REPO/contents/STOP" 2>&1); then
+            stopped=true
+          elif ! grep -q 'HTTP 404' <<<"$out"; then
+            if [ "$EVENT" != "issue_comment" ]; then
+              echo "cannot read STOP, not waking: $out" >&2
+              exit 1
+            fi
+          fi
+          if [ "$stopped" = true ] && [ "$EVENT" != "issue_comment" ]; then
+            echo "stopped: STOP file present, no wake comment posted"
+            exit 0
+          fi
 
           # Current state (missing file = never woken).
           if state=$(gh api "repos/$REPO/contents/$STATE_PATH" 2>/dev/null); then

@@ -1,0 +1,74 @@
+# Not-Aus: "stop" creates the file STOP, "resume" deletes it. Manual trigger only.
+# Uses no third-party action: the contents API is called through gh with GITHUB_TOKEN.
+# Both actions are idempotent: stop while stopped and resume while running are no-ops.
+name: kill-switch
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "stop = create STOP (dot halts agents, wake stops); resume = delete STOP"
+        type: choice
+        options:
+          - stop
+          - resume
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kill-switch
+  cancel-in-progress: false
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      ACTION: ${{ inputs.action }}
+    steps:
+      - name: Create or delete STOP
+        run: |
+          set -euo pipefail
+          path=STOP
+          if info=$(gh api "repos/$REPO/contents/$path" 2>&1); then
+            present=true
+            sha=$(jq -r .sha <<<"$info")
+          elif grep -q 'HTTP 404' <<<"$info"; then
+            present=false
+            sha=""
+          else
+            echo "cannot read $path, nothing changed: $info" >&2
+            exit 1
+          fi
+
+          case "$ACTION" in
+            stop)
+              if [ "$present" = true ]; then
+                echo "already stopped (no-op)"
+                exit 0
+              fi
+              text="stopped $(date -u +%Y-%m-%dT%H:%M:%SZ) by $GITHUB_ACTOR"
+              jq -n --arg m "kill-switch: stop" --arg c "$(printf '%s\n' "$text" | base64 -w0)" \
+                '{message: $m, content: $c}' \
+                | gh api -X PUT "repos/$REPO/contents/$path" --input - >/dev/null
+              echo "STOP created: $text"
+              ;;
+            resume)
+              if [ "$present" = false ]; then
+                echo "not stopped (no-op)"
+                exit 0
+              fi
+              jq -n --arg m "kill-switch: resume" --arg s "$sha" \
+                '{message: $m, sha: $s}' \
+                | gh api -X DELETE "repos/$REPO/contents/$path" --input - >/dev/null
+              echo "STOP removed by $GITHUB_ACTOR"
+              ;;
+            *)
+              echo "unknown action: $ACTION" >&2
+              exit 1
+              ;;
+          esac
