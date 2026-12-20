@@ -246,7 +246,7 @@ class PlanTests(unittest.TestCase):
             "pilot": {None: "go", "clarify": "go"},
             "money": {None: "clarify", "go": "clarify"},
             "publication": {None: "clarify", "go": "clarify"},
-            # rights on a work item (not the collection issue) is held like an invalid value
+            # rights is no gate value (owner Q45): held like an invalid value
             "rights": {None: "clarify", "go": "clarify"},
         }
         for gate, rules in moved.items():
@@ -328,8 +328,8 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify"), ask])
 
     def test_probe_s2_rights_misuse_is_held_then_money_goes_back(self):
-        # probe S2 (13-audit-7 A7-3): rights misuse in clarify is held like an invalid
-        # value (no lift to go, one comment); the dot sets the field from the text, and a
+        # probe S2 (13-audit-7 A7-3): rights (no gate value, Q45) in clarify is held like
+        # an invalid value (no lift to go, one comment); the dot sets the field, and a
         # go at money must not pass the money gate
         t0 = body(created_by="agent", type_="feature", **{"Owner gate": "rights"})
         actions, _ = self.plan(issue(52, ["clarify", "feature"], text=t0, author="perpetua-git"))
@@ -459,49 +459,10 @@ class PlanTests(unittest.TestCase):
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [])
 
-    def test_rights_collection_issue_stays_in_clarify(self):
-        # only the owner resolves the rights collection issue; agents never lift it to go
-        text = body(created_by="agent", type_="chore", **{"Owner gate": "rights"})
-        for title in ("Rights collection", " rights COLLECTION "):
-            for labels, expected in ((["chore"], [("add", "clarify")]),
-                                     (["clarify", "chore"], []),
-                                     (["go", "chore"], [("remove", "go"), ("add", "clarify")])):
-                actions, notes = self.plan(issue(40, labels, text=text, author="perpetua-git",
-                                                 title=title))
-                self.assertEqual(actions, expected, (title, labels))
-                self.assertFalse(any(n.startswith("VIOLATION") for n in notes), labels)
-
-    def test_rights_collection_issue_never_stays_in_go(self):
-        # 5-audit-6 m5: the collection issue is never built (state README step 7), so a
-        # go there is reset whoever set it; the owner resolves its rows by comment
-        ev = [labeled("go", "2026-12-20T11:00:00Z", OWNER)]
-        text = body(created_by="agent", type_="chore", **{"Owner gate": "rights"})
-        text += "\n\nOwner approval: rights " + self.APPROVAL_URL % 77 + "\n"
-        co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
-        actions, _ = reconcile.plan_issue(
-            issue(32, ["go", "chore"], text=text, author="perpetua-git",
-                  title="Rights collection"), lambda: ev, lambda: co)
-        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
-
-    def test_second_rights_collection_issue_is_misuse(self):
-        # 5-audit-6 n2: only the lowest open issue with the title is the collection
-        text = body(created_by="agent", type_="chore", **{"Owner gate": "rights"})
-        api = FakeApi([issue(19, ["clarify", "chore"], text=text, title="Rights collection"),
-                       issue(60, ["clarify", "chore"], text=text, title="Rights collection")])
-        lines = []
-        reconcile.run(api, out=lines.append)
-        self.assertNotIn(("remove", 19, "clarify"), api.calls)
-        # 60 is a misuse: held like an invalid value, so no lift to go, one comment
-        self.assertNotIn(("remove", 60, "clarify"), api.calls)
-        self.assertNotIn(("add", 60, ("go",)), api.calls)
-        self.assertTrue(any(c[0] == "comment" and c[1] == 60 and reconcile.GATE_MARKER in c[2]
-                            for c in api.calls))
-        self.assertTrue(any(line.startswith("#60 VIOLATION") for line in lines))
-
-    def test_rights_gate_on_work_item_is_held_like_invalid(self):
-        # probe P1 (13-audit-4 A4-1), 13-audit-7 A7-3: a misused rights gate on a work
-        # item is held like an invalid value: never go, one GATE_COMMENT for an agent
-        # issue, one VIOLATION note (no second one for the invalid gate)
+    def test_rights_gate_is_held_like_invalid(self):
+        # owner Q45 (2026-12-21): there is no rights gate and no rights collection issue;
+        # rights is an invalid value: never go, one GATE_COMMENT for an agent issue, one
+        # VIOLATION note
         ask = ("comment", reconcile.GATE_COMMENT.format(problem="empty or invalid"))
         text = body(created_by="agent", type_="feature", **{"Owner gate": "rights"})
         for labels, expected in ((["go", "feature"], [("remove", "go"), ("add", "clarify"), ask]),
@@ -510,8 +471,8 @@ class PlanTests(unittest.TestCase):
             actions, notes = self.plan(issue(41, labels, text=text, author="perpetua-git"))
             self.assertEqual(actions, expected, labels)
             self.assertEqual([n for n in notes if n.startswith("VIOLATION")],
-                             ["VIOLATION Owner gate rights on a work item, held like an "
-                              "invalid value"], labels)
+                             ["VIOLATION agent issue with invalid Owner gate, handled like "
+                              "money"], labels)
         # the gate comment is posted once: an earlier one on the issue suppresses it
         earlier = [comment("perpetua-git", "2026-12-20T10:00:00Z", cid=4, text=ask[1])]
         actions, _ = reconcile.plan_issue(issue(41, ["clarify", "feature"], text=text,
@@ -519,13 +480,12 @@ class PlanTests(unittest.TestCase):
                                           lambda: [], lambda: earlier)
         self.assertEqual(actions, [])
 
-    def test_rights_misuse_on_owner_issue_is_held_without_comment(self):
-        # The owner's own work item with rights: held in clarify or go, no comment (only
-        # agent issues get the GATE_COMMENT), VIOLATION note stays
+    def test_rights_on_owner_issue_is_held_without_comment(self):
+        # The owner's own work item with rights (invalid value): held, no comment (only
+        # agent issues get the GATE_COMMENT)
         text = body(created_by="owner", type_="feature", **{"Owner gate": "rights"})
-        actions, notes = self.plan(issue(44, ["go", "feature"], text=text, author=OWNER))
+        actions, _ = self.plan(issue(44, ["go", "feature"], text=text, author=OWNER))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
-        self.assertTrue(any(n.startswith("VIOLATION Owner gate rights") for n in notes))
 
     def test_approval_line_with_crlf_keeps_go(self):
         # body saved with Windows line endings (13-audit-4 A4-3)

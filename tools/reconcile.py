@@ -59,15 +59,14 @@ RAW_COMMENT = (
     + RECONCILER_MARKER
 )
 # Posted once per issue (the second marker prevents repeats) when an agent issue is held
-# because of its Owner gate field: an empty or invalid value, or a rights gate on a work
-# item, which is held like an invalid value too (V20). The comment changes updated_at, so
-# the dot re-evaluates the issue on its next run and fixes the field (library
+# because of its Owner gate field: an empty or invalid value (V20). The comment changes
+# updated_at, so the dot re-evaluates the issue on its next run and fixes the field (library
 # docs/work-system.md, Owner gate field).
 GATE_MARKER = "<!-- reconciler:owner-gate -->"
 GATE_COMMENT = (
     "Reconciler: the Owner gate field of this agent issue is {problem}, so it is not "
-    "lifted to go. Dot: set a valid value (none, pilot, money, publication; rights only "
-    "on the issue titled \"Rights collection\"), judged from the issue text; the normal "
+    "lifted to go. Dot: set a valid value (none, pilot, money, publication), "
+    "judged from the issue text; the normal "
     "flow follows (docs/work-system.md).\n\n" + GATE_MARKER + "\n" + RECONCILER_MARKER
 )
 # Posted once per issue (marker) when a go at a money or publication gate is reset and
@@ -167,13 +166,9 @@ def is_agent_issue(issue, sections):
 
 # Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
 # verified), so a pilot issue may be built. money and publication wait for the owner.
-# rights waits only on the rights collection issue, never on a work item.
 # An invalid or empty value is reported and handled like money (fail-safe:
 # never lifted to go); an agent issue gets one GATE_COMMENT so the dot fixes it.
-# rights holds only the single rights collection issue, recognised by its fixed
-# title RIGHTS_TITLE (case and outer spaces ignored). On any other issue rights is
-# a misuse: reported (VIOLATION) and held like an invalid value (no go; an agent
-# issue gets the GATE_COMMENT; 13-audit-7 A7-3).
+# There is no rights gate (owner Q45, 2026-12-21): rights is an invalid value.
 # A formatted owner issue without status goes to clarify once, so the dot judges
 # it for GO (5-audit-5 M1). The form field clarify_owner is informational only:
 # the reconciler ignores it; the only waits are the Owner gate values (Q11).
@@ -181,12 +176,10 @@ def is_agent_issue(issue, sections):
 # for exactly that gate value (owner_approved_go); otherwise it goes back to clarify,
 # also when the gate changed after the go (5-audit-6 B1). The approval must also
 # postdate the last change of the gate into its current value (gate_since, from the
-# body edit history; 13-audit-7 A7-2). The rights collection issue is never built,
-# so it never stays in go.
+# body edit history; 13-audit-7 A7-2).
 GATES_BUILDABLE = ("none", "pilot")
-GATES_WAITING = ("money", "publication", "rights")
+GATES_WAITING = ("money", "publication")
 GATES_APPROVABLE = ("money", "publication")
-RIGHTS_TITLE = "Rights collection"
 APPROVAL_LINE = re.compile(r"^Owner approval:[ \t]*([A-Za-z]+)[ \t]+(\S+)[ \t]*$", re.MULTILINE)
 COMMENT_ID = re.compile(r"#issuecomment-(\d+)$")
 
@@ -198,15 +191,6 @@ def owner_gate(sections, duplicates=()):
         return None
     value = sections.get("Owner gate", "").strip().lower()
     return value if value in GATES_BUILDABLE + GATES_WAITING else None
-
-
-def is_rights_collection(issue, collection=None):
-    """The rights collection issue: title RIGHTS_TITLE (case and outer spaces ignored).
-    collection, when known (run()), is the lowest open issue number with that title and
-    gate rights; a second one is a misuse (A6 "never a second one", 5-audit-6 n2)."""
-    if (issue.get("title") or "").strip().lower() != RIGHTS_TITLE.lower():
-        return False
-    return collection is None or issue.get("number") == collection
 
 
 def _lf(text):
@@ -333,15 +317,13 @@ STATUS_PRECEDENCE = ("archived", "verified", "done", "parked/hold", "future", "b
                      "clarify", "go")
 
 
-def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None,
-               edits_fn=lambda: []):
+def plan_issue(issue, events_fn, comments_fn=lambda: [], edits_fn=lambda: []):
     """Return (actions, notes) for one issue.
 
     actions: list of ("add"|"remove", label) or ("comment", text)
     notes:   short strings with label names only (safe for public logs)
     events_fn, comments_fn, edits_fn: callables returning the issue events, comments
     and body edits (gate history), only called when needed
-    collection: number of the rights collection issue (run()), None = by title only
     """
     labels = [lbl["name"] for lbl in issue.get("labels", [])]
     sections = parse_sections(issue.get("body"))
@@ -376,16 +358,11 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], collection=None,
             notes.append("several status labels, latest: " + current)
     target = current
     gate = owner_gate(sections, dups)
-    misuse = gate == "rights" and not is_rights_collection(issue, collection)
-    if misuse:
-        notes.append("VIOLATION Owner gate rights on a work item, held like an invalid value")
-        gate = None
-    waiting = gate not in GATES_BUILDABLE  # money, publication, rights or invalid
+    waiting = gate not in GATES_BUILDABLE  # money, publication or invalid
     label = gate or "invalid"
     problem = hint = None
     if gated and gate is None:
-        if not misuse:  # the misuse note above already reports it
-            notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
+        notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
         if current in (None, "clarify", "go"):
             problem = "empty or invalid"
     if current is None:
@@ -661,15 +638,7 @@ def stop_check(sources, out=print):
     return "ok"
 
 
-def rights_collection_number(issues):
-    """Lowest open issue number with the rights collection title and gate rights."""
-    found = [i["number"] for i in issues if is_rights_collection(i)
-             and owner_gate(parse_sections(i.get("body")), duplicate_sections(i.get("body")))
-             == "rights"]
-    return min(found) if found else None
-
-
-def reconcile_issue(api, issue, dry_run, out, collection=None):
+def reconcile_issue(api, issue, dry_run, out):
     """Plan and apply one issue. Returns (changed 0 or 1, violations)."""
     number = issue["number"]
     cache = {}
@@ -689,7 +658,7 @@ def reconcile_issue(api, issue, dry_run, out, collection=None):
             cache["ed"] = api.edits(number)
         return cache["ed"]
 
-    actions, notes = plan_issue(issue, events_fn, comments_fn, collection, edits_fn)
+    actions, notes = plan_issue(issue, events_fn, comments_fn, edits_fn)
     violations = 0
     for note in notes:
         out("#%d %s" % (number, note))
@@ -719,10 +688,9 @@ def run(api, dry_run=False, out=print):
     """
     issues = [i for i in api.open_issues() if "pull_request" not in i]
     changed = violations = errors = 0
-    collection = rights_collection_number(issues)
     for issue in sorted(issues, key=lambda i: i["number"]):
         try:
-            c, v = reconcile_issue(api, issue, dry_run, out, collection)
+            c, v = reconcile_issue(api, issue, dry_run, out)
         except ERRORS as exc:
             errors += 1
             out("#%d error: %s" % (issue["number"], exc))
