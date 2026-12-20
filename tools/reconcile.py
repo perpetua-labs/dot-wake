@@ -47,10 +47,14 @@ REQUIRED_SECTIONS = [
     "History",
 ]
 
+# Every comment the reconciler posts carries this marker, so its own comments (posted
+# with the owner's token) never count as owner approval.
+RECONCILER_MARKER = "<!-- reconciler -->"
 RAW_COMMENT = (
     "Reconciler: removed status label(s) {labels} - this issue is not formatted yet "
     "(docs/work-system.md, raw issues carry no status label). The formatting agent "
-    "treats a status label set by Marcel as his intent and sets it again after formatting."
+    "treats a status label set by Marcel as his intent and sets it again after formatting.\n\n"
+    + RECONCILER_MARKER
 )
 
 HEADING = re.compile(r"^#{2,3}\s+(.+?)\s*$")
@@ -91,35 +95,67 @@ def created_by_agent(sections):
     return sections.get("Created by", "").strip().lower().startswith("agent")
 
 
-# Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
-# verified), so a pilot issue may be built; money and publication wait for Marcel
-# before any work starts. An invalid value is reported and handled like money.
-GATES_BUILDABLE = ("none", "pilot")
-GATES_WAITING = ("money", "publication")
 OWNER_LOGINS = tuple(o.strip() for o in os.environ.get(
     "OWNER_LOGINS", "Marcel-Bich").split(",") if o.strip())
 
 
+def is_owner(login, owners=OWNER_LOGINS):
+    """GitHub logins are case-insensitive; a missing login is no owner."""
+    return bool(login) and login.lower() in {o.lower() for o in owners}
+
+
+def is_agent_issue(issue, sections):
+    """Gate applicability (money, publication, rights, invalid). The immutable author
+    (user.login) counts too: an issue not opened by an owner login is gated whatever
+    the form field says (fail-safe). Lifting to go uses created_by_agent() only, so
+    an issue the agent account opened for Marcel is not lifted without his GO."""
+    author = (issue.get("user") or {}).get("login")
+    return created_by_agent(sections) or not is_owner(author)
+
+
+# Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
+# verified), so a pilot issue may be built. money, publication and rights wait for
+# Marcel; rights is set only on the single rights collection issue, never on a work
+# item. An invalid value is reported and handled like money.
+GATES_BUILDABLE = ("none", "pilot")
+GATES_WAITING = ("money", "publication", "rights")
+APPROVAL_LINE = re.compile(r"^Owner approval:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
+COMMENT_ID = re.compile(r"#issuecomment-(\d+)$")
+
+
 def owner_gate(sections):
-    """Normalized Owner gate field: one of the four values, or None when invalid."""
+    """Normalized Owner gate field: one of the values, or None when invalid."""
     value = sections.get("Owner gate", "").strip().lower()
     return value if value in GATES_BUILDABLE + GATES_WAITING else None
 
 
-def owner_approved_go(events, comments_fn, owners=OWNER_LOGINS):
-    """True when `go` on a gated issue goes back to Marcel: he added the newest
-    `go` label himself, or he commented before an agent added it (the agent
-    judged his comment as the approval, A6 a). Comment texts are not read here."""
+def owner_approved_go(body, events, comments_fn, owners=OWNER_LOGINS):
+    """True when the newest `go` on a gated issue is Marcel's: he set the label
+    himself, or the body cites his approval comment in a line
+    `Owner approval: <comment URL>` (the agent judges his text, A6 a, and writes
+    the line). The cited comment must exist on this issue, be by an owner login,
+    not be a reconciler comment (marker) and predate the go. Other owner comments
+    do not count. The comment text is not read here."""
     gos = [ev for ev in events
            if ev.get("event") == "labeled" and (ev.get("label") or {}).get("name") == "go"]
     if not gos:
         return False
     last = max(gos, key=lambda ev: ev.get("created_at", ""))
-    if (last.get("actor") or {}).get("login") in owners:
+    if is_owner((last.get("actor") or {}).get("login"), owners):
         return True
+    ids = set()
+    for url in APPROVAL_LINE.findall(body or ""):
+        m = COMMENT_ID.search(url)
+        if m:
+            ids.add(m.group(1))
     when = last.get("created_at", "")
-    return any((c.get("user") or {}).get("login") in owners and c.get("created_at", "") <= when
-               for c in comments_fn())
+    for c in comments_fn():
+        if (str(c.get("id")) in ids
+                and is_owner((c.get("user") or {}).get("login"), owners)
+                and RECONCILER_MARKER not in (c.get("body") or "")
+                and c.get("created_at", "") <= when):
+            return True
+    return False
 
 
 def field_choice(sections, name, allowed):
@@ -166,7 +202,8 @@ def plan_issue(issue, events_fn, comments_fn=lambda: []):
             notes.append("status label on raw issue removed: " + ",".join(status))
         return actions, notes
 
-    agent = created_by_agent(sections)
+    agent = created_by_agent(sections)  # lifts to go
+    gated = is_agent_issue(issue, sections)  # gate applicability
 
     # status: exactly one; compute the target, then diff against the labels
     current = status[0] if len(status) == 1 else None
@@ -183,13 +220,13 @@ def plan_issue(issue, events_fn, comments_fn=lambda: []):
         gate = owner_gate(sections)
         waiting = gate not in GATES_BUILDABLE  # money, publication or invalid
         label = gate or "invalid"
-        if agent and gate is None:
+        if gated and gate is None:
             notes.append("VIOLATION agent issue with invalid Owner gate, handled like money")
         if current is None:
             if agent and not waiting:
                 target = "go"
                 notes.append("agent issue without status -> go")
-            elif agent:
+            elif gated and waiting:
                 target = "clarify"
                 notes.append("agent issue at %s gate without status -> clarify" % label)
             else:
@@ -197,8 +234,8 @@ def plan_issue(issue, events_fn, comments_fn=lambda: []):
         elif current == "clarify" and agent and not waiting:
             target = "go"
             notes.append("agent issue in clarify -> go")
-        elif current == "go" and agent and waiting:
-            if owner_approved_go(events_fn(), comments_fn):
+        elif current == "go" and gated and waiting:
+            if owner_approved_go(issue.get("body"), events_fn(), comments_fn):
                 notes.append("agent issue at %s gate in go, approved by owner" % label)
             else:
                 target = "clarify"
@@ -330,7 +367,10 @@ class GhApi(HttpApi):
             capture_output=True, text=True, check=False,
         )
         if res.returncode != 0:
-            raise ApiError("gh api failed on " + args[-1].split("?")[0])
+            # gh names the HTTP status on API errors; no response content is kept
+            code = re.search(r"HTTP (\d{3})", res.stderr or "")
+            raise ApiError("gh api failed on " + args[-1].split("?")[0],
+                           int(code.group(1)) if code else None)
         if lines:
             return [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
         return json.loads(res.stdout) if res.stdout.strip() else None
@@ -350,7 +390,11 @@ class GhApi(HttpApi):
         return [entry.get("name") for entry in page]
 
     def remove_label(self, number, name):
-        self._gh(["-X", "DELETE", "repos/%s/issues/%d/labels/%s" % (self.repo, number, name)])
+        try:
+            self._gh(["-X", "DELETE", "repos/%s/issues/%d/labels/%s" % (self.repo, number, name)])
+        except ApiError as exc:
+            if exc.status != 404:  # 404: label already gone, the goal is reached
+                raise
 
     def comment(self, number, text):
         self._gh(["-X", "POST", "--input", "-", "repos/%s/issues/%d/comments" % (self.repo, number)],

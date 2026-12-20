@@ -1,6 +1,9 @@
 """Tests for reconcile.py with a fake GitHub API. Run: python3 -m unittest discover -s tools -v"""
 
+import importlib.util
 import os
+import re
+import subprocess
 import sys
 import unittest
 
@@ -26,9 +29,10 @@ def body(created_by="Marcel", type_="feature", priority="normal", **extra):
     return "\n\n".join("### %s\n\n%s" % (k, extra.get(k, v)) for k, v in fields)
 
 
-def issue(number, labels=(), text=None, pr=False):
+def issue(number, labels=(), text=None, pr=False, author="Marcel-Bich"):
     item = {"number": number, "title": "TITLE-%d" % number,
             "labels": [{"name": n} for n in labels],
+            "user": {"login": author},
             "body": body() if text is None else text}
     if pr:
         item["pull_request"] = {}
@@ -77,11 +81,14 @@ def labeled(name, ts, actor="perpetua-git"):
             "actor": {"login": actor}}
 
 
-def comment(login, ts):
-    return {"user": {"login": login}, "created_at": ts, "body": "secret comment"}
+def comment(login, ts, cid=1, text="secret comment"):
+    return {"id": cid, "user": {"login": login}, "created_at": ts, "body": text}
 
 
-FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.join(HERE, "fixtures")
+# Library checkout for the fixture drift check: PERPETUA_LIBRARY or the sibling ../library.
+LIBRARY_DIR = os.environ.get("PERPETUA_LIBRARY") or os.path.join(HERE, "..", "..", "library")
 
 
 def fixture(name):
@@ -185,7 +192,7 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(actions, [("remove", "go"), ("add", "clarify")], gate)
 
     def test_reconciler_never_sets_done_verified_or_archived(self):
-        for gate in ("none", "pilot", "money", "publication"):
+        for gate in ("none", "pilot", "money", "publication", "rights"):
             for status in ([], ["clarify"], ["go"], ["blocked"], ["done"]):
                 text = body(created_by="agent", type_="bug", **{"Owner gate": gate})
                 actions, _ = self.plan(issue(23, status + ["bug"], text=text))
@@ -200,6 +207,7 @@ class PlanTests(unittest.TestCase):
             "pilot": {None: "go", "clarify": "go"},
             "money": {None: "clarify", "go": "clarify"},
             "publication": {None: "clarify", "go": "clarify"},
+            "rights": {None: "clarify", "go": "clarify"},
         }
         for gate, rules in moved.items():
             for status in [None] + reconcile.STATUS:
@@ -220,10 +228,18 @@ class PlanTests(unittest.TestCase):
             actions, _ = self.plan(issue(31, ["go", "bug"], text=text))
             self.assertEqual(actions, [], gate)
 
-    def plan_go_at_gate(self, events, comments, gate="money"):
-        text = body(created_by="agent", type_="bug", **{"Owner gate": gate})
-        return reconcile.plan_issue(issue(32, ["go", "bug"], text=text),
+    APPROVAL_URL = "https://github.com/perpetua-labs/library/issues/32#issuecomment-%d"
+
+    def plan_go_at_gate(self, events, comments, gate="money", author="perpetua-git",
+                        created_by="agent", text=None):
+        if text is None:
+            text = body(created_by=created_by, type_="bug", **{"Owner gate": gate})
+        return reconcile.plan_issue(issue(32, ["go", "bug"], text=text, author=author),
                                     lambda: events, lambda: comments)
+
+    def with_approval(self, cid, gate="money"):
+        text = body(created_by="agent", type_="bug", **{"Owner gate": gate})
+        return text + "\n\nOwner approval: " + self.APPROVAL_URL % cid + "\n"
 
     def test_go_at_gate_set_by_owner_stays(self):
         ev = [labeled("go", "2026-12-20T10:00:00Z", "Marcel-Bich")]
@@ -231,11 +247,45 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [])
         self.assertTrue(any("approved by owner" in n for n in notes))
 
-    def test_go_at_gate_set_by_agent_after_owner_comment_stays(self):
+    def test_unrelated_owner_comment_does_not_approve_go(self):
+        # probe C: an owner comment before the agent's go, without an approval line
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z")]
+        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=5)]
         actions, _ = self.plan_go_at_gate(ev, co, gate="publication")
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_valid_approval_line_keeps_go(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        actions, notes = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [])
+        self.assertTrue(any("approved by owner" in n for n in notes))
+
+    def test_approval_line_to_non_owner_comment_goes_back(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        co = [comment("perpetua-git", "2026-12-20T10:00:00Z", cid=77)]
+        actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_approval_line_to_reconciler_comment_goes_back(self):
+        # the reconciler posts with the owner's token: its own comment is no approval
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        own = reconcile.RAW_COMMENT.format(labels="go")
+        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77, text=own)]
+        actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_approval_comment_newer_than_go_goes_back(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        co = [comment("Marcel-Bich", "2026-12-20T12:00:00Z", cid=77)]
+        actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_approval_line_to_missing_comment_goes_back(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        co = [comment("Marcel-Bich", "2026-12-20T10:00:00Z", cid=77)]
+        actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(99))
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_go_at_gate_set_by_agent_without_owner_goes_back(self):
         ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
@@ -253,6 +303,56 @@ class PlanTests(unittest.TestCase):
     def test_go_at_gate_without_events_goes_back(self):
         actions, _ = self.plan_go_at_gate([], [comment("Marcel-Bich", "2026-12-20T10:00:00Z")])
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_agent_go_on_owner_authored_issue_with_agent_field_is_gated(self):
+        # probe I: the field says Marcel, the author is the agent account -> agent issue
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        actions, _ = self.plan_go_at_gate(ev, [], created_by="Marcel")
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_owner_authored_issue_go_at_gate_is_not_gated(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        actions, _ = self.plan_go_at_gate(ev, [], author="Marcel-Bich", created_by="Marcel")
+        self.assertEqual(actions, [])
+
+    def test_missing_author_counts_as_agent(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        actions, _ = self.plan_go_at_gate(ev, [], author=None, created_by="Marcel")
+        self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
+
+    def test_owner_login_is_case_insensitive(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "marcel-bich")]
+        actions, _ = self.plan_go_at_gate(ev, [])
+        self.assertEqual(actions, [])
+
+    def test_rights_collection_issue_stays_in_clarify(self):
+        # only Marcel resolves the rights collection issue; agents never lift it to go
+        text = body(created_by="agent", type_="chore", **{"Owner gate": "rights"})
+        for labels, expected in ((["chore"], [("add", "clarify")]),
+                                 (["clarify", "chore"], []),
+                                 (["go", "chore"], [("remove", "go"), ("add", "clarify")])):
+            actions, notes = self.plan(issue(40, labels, text=text))
+            self.assertEqual(actions, expected, labels)
+            self.assertFalse(any(n.startswith("VIOLATION") for n in notes), labels)
+
+    def test_rights_issue_go_by_owner_stays(self):
+        ev = [labeled("go", "2026-12-20T11:00:00Z", "Marcel-Bich")]
+        actions, _ = self.plan_go_at_gate(ev, [], gate="rights")
+        self.assertEqual(actions, [])
+
+    def test_rights_gate_does_not_block_work_items(self):
+        # a work item (gate none) in clarify is built, whatever other rights issues say
+        text = body(created_by="agent", type_="feature", **{"Owner gate": "none"})
+        actions, _ = self.plan(issue(41, ["clarify", "feature"], text=text))
+        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
+
+    def test_owner_field_issue_from_agent_account_is_not_lifted(self):
+        # the agent account opened it for Marcel: gate none is no gate, so it needs his GO
+        text = body(created_by="Marcel", type_="feature")
+        actions, _ = self.plan(issue(42, ["clarify", "feature"], text=text, author="perpetua-git"))
+        self.assertEqual(actions, [])
+        actions, _ = self.plan(issue(43, ["feature"], text=text, author="perpetua-git"))
+        self.assertEqual(actions, [])
 
     def test_owner_issue_in_clarify_stays(self):
         actions, _ = self.plan(issue(6, ["clarify", "feature"]))
@@ -472,6 +572,76 @@ class HttpApiTests(unittest.TestCase):
         api._call = lambda method, path, payload=None: ({"name": "x"}, "")
         with self.assertRaises(reconcile.ApiError):
             api.root_names("o/state")
+
+
+class GhApiTests(unittest.TestCase):
+    def remove_with_gh(self, stderr, returncode=1):
+        orig = reconcile.subprocess.run
+        reconcile.subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, returncode, "", stderr)
+        try:
+            reconcile.GhApi("o/r").remove_label(1, "go")
+        finally:
+            reconcile.subprocess.run = orig
+
+    def test_remove_label_404_is_success(self):
+        self.remove_with_gh("gh: Label does not exist (HTTP 404)")  # no exception
+
+    def test_remove_label_other_error_raises_with_status(self):
+        with self.assertRaises(reconcile.ApiError) as ctx:
+            self.remove_with_gh("gh: Server Error (HTTP 500)")
+        self.assertEqual(ctx.exception.status, 500)
+
+
+class CommentTests(unittest.TestCase):
+    def test_reconciler_comment_carries_marker(self):
+        self.assertIn(reconcile.RECONCILER_MARKER, reconcile.RAW_COMMENT)
+        actions, _ = reconcile.plan_issue(issue(3, ["go", "bug"], text="free text"), lambda: [])
+        texts = [text for kind, text in actions if kind == "comment"]
+        self.assertEqual(len(texts), 1)
+        self.assertIn(reconcile.RECONCILER_MARKER, texts[0])
+
+
+class FixtureSyncTests(unittest.TestCase):
+    """Fixtures equal what the library generators produce (drift check). They need a
+    library checkout (PERPETUA_LIBRARY or ../library) and are skipped without one."""
+
+    def library(self, *parts):
+        path = os.path.join(LIBRARY_DIR, *parts)
+        if not os.path.isfile(path):
+            self.skipTest("no library checkout at %s (set PERPETUA_LIBRARY)" % LIBRARY_DIR)
+        return path
+
+    def test_merge_audit_fixtures_equal_issue_body(self):
+        spec = importlib.util.spec_from_file_location(
+            "merge_audit_src", self.library(".github", "scripts", "merge_audit.py"))
+        ma = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ma)
+        self.assertEqual(fixture("merge_audit_issue.md"), ma.issue_body(
+            "perpetua-labs/core", "a" * 40, 19, "no audit marker for the head SHA"))
+        self.assertEqual(fixture("merge_audit_direct_issue.md"), ma.issue_body(
+            "perpetua-labs/library", "b" * 40, None,
+            "direct push without PR by a non-owner account"))
+
+    def test_docs_watch_fixture_equals_workflow_body(self):
+        with open(self.library(".github", "workflows", "docs-watch.yml"), encoding="utf-8") as fh:
+            src = fh.read()
+        text = fixture("docs_watch_issue.md")
+        # the fields loop of the workflow: "Name|value" pairs, $TYPE_LABEL and the run id
+        # are replaced by the workflow env value and the fixture's run id 4242
+        loop = src.split("for f in", 1)[1].split("; do", 1)[0]
+        pairs = re.findall(r'"([^"|]+)\|([^"]*)"', loop)
+        type_label = re.search(r"TYPE_LABEL:\s*(\S+)", src).group(1)
+        self.assertIn('echo "### Requirement (verbatim)"', src)
+        self.assertIn('echo "### Success Criteria (= DoD)"', src)
+        sections = reconcile.parse_sections(text)
+        self.assertEqual(list(sections), ["Requirement (verbatim)", "Success Criteria (= DoD)"]
+                         + [name for name, _ in pairs])
+        for name, value in pairs:
+            value = value.replace("$TYPE_LABEL", type_label).replace("$GITHUB_RUN_ID", "4242")
+            self.assertEqual(sections[name], value, name)
+        for line in re.findall(r"^\s*echo '(- \[ \] .*|> .*)'\s*$", src, re.M):
+            self.assertIn(line, text)
 
 
 if __name__ == "__main__":
