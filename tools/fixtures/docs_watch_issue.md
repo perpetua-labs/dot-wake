@@ -2,7 +2,7 @@
 
 > "Die Startlektüre ist höchstens 30.000 Byte groß. Jede Regel ist nur einmal definiert"
 
-Befund am Commit 0123456789abcdef0123456789abcdef01234567:
+Finding at commit 0123456789abcdef0123456789abcdef01234567:
 
 ```
 doccheck: VIOLATION | start set 30002/30000 B | 24 docs | 15 rule IDs
@@ -14,9 +14,9 @@ Fingerprint: `docs-watch-fp:920a7659d1ecf375`
 
 ### Success Criteria (= DoD)
 
-- [ ] `python3 tools/doccheck.py --core ../core` endet mit OK (Exit 0).
-- [ ] Keine Regel verloren: verschobene Texte unverändert nach `archive/`, Eintrag in `archive/rule-map.md`.
-- [ ] Startlektüre und Regeln nach core AGENTS.md A3; Verfahren in `docs/instruction-fields.md`.
+- [ ] `python3 tools/doccheck.py --core ../core` exits with OK (exit 0).
+- [ ] No rule lost: moved texts go unchanged to `archive/`, with an entry in `archive/rule-map.md`.
+- [ ] Start set and rules per core AGENTS.md A3; procedure in `docs/instruction-fields.md`.
 
 ### Created by
 
