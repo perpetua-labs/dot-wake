@@ -67,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$LIBRARY_TOKEN" ]; then
-            echo "skip: LIBRARY_TOKEN secret not set (see docs/owner-setup.md in library)"; exit 0
+            echo "skip: LIBRARY_TOKEN secret not set (see docs/owner-setup.md of the work system spec)"; exit 0
           fi
           gh api -H "Accept: application/vnd.github.raw" \
             "repos/$REPO/contents/tools/reconcile.py?ref=$GITHUB_SHA" > reconcile.py

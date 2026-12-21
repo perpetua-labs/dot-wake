@@ -1,6 +1,6 @@
 ### Requirement (verbatim)
 
-Merge verifier (Q10 c): commit perpetua-labs/library@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb reached main without the audit evidence `AUDIT: PASS <head-sha>`. Reason: direct push without PR by a non-owner account. PR: none (direct push).
+Merge verifier (Q10 c): commit perpetua-labs/repo-b@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb reached main without the audit evidence `AUDIT: PASS <head-sha>`. Reason: direct push without PR by a non-owner account. PR: none (direct push).
 
 ### Success Criteria (= DoD)
 
@@ -26,7 +26,7 @@ critical
 
 ### Target repo
 
-library
+repo-b
 
 ### Model and effort (wish)
 
@@ -56,4 +56,4 @@ agent
 
 - created by the merge verifier (push to main)
 
-<!-- merge-audit perpetua-labs/library bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->
+<!-- merge-audit perpetua-labs/repo-b bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb -->

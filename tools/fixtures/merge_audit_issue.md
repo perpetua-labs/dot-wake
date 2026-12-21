@@ -1,6 +1,6 @@
 ### Requirement (verbatim)
 
-Merge verifier (Q10 c): commit perpetua-labs/core@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa reached main without the audit evidence `AUDIT: PASS <head-sha>`. Reason: no audit marker for the head SHA. PR: perpetua-labs/core#19.
+Merge verifier (Q10 c): commit perpetua-labs/repo-a@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa reached main without the audit evidence `AUDIT: PASS <head-sha>`. Reason: no audit marker for the head SHA. PR: perpetua-labs/repo-a#19.
 
 ### Success Criteria (= DoD)
 
@@ -14,7 +14,7 @@ agent
 
 ### Parent
 
-perpetua-labs/core#19
+perpetua-labs/repo-a#19
 
 ### Type
 
@@ -26,7 +26,7 @@ critical
 
 ### Target repo
 
-core
+repo-a
 
 ### Model and effort (wish)
 
@@ -56,4 +56,4 @@ agent
 
 - created by the merge verifier (push to main)
 
-<!-- merge-audit perpetua-labs/core aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->
+<!-- merge-audit perpetua-labs/repo-a aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa -->

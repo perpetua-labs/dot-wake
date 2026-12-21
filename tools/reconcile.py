@@ -68,11 +68,13 @@ REQUIRED_SECTIONS = [
 RECONCILER_MARKER = "<!-- reconciler -->"
 RAW_COMMENT = (
     "Reconciler: removed status label(s) {labels} - this issue is not formatted yet "
-    "(library docs/work-system.md, raw issues carry no status label). The formatting agent "
-    "treats a status label set by the owner as the owner's intent and sets it again after "
-    "formatting.\n\n"
+    "(work system spec, docs/work-system.md: raw issues carry no status label). The "
+    "formatting agent treats a status label set by the owner as the owner's intent and sets "
+    "it again after formatting.\n\n"
     + RECONCILER_MARKER
 )
+# The posted comments name the spec without its repository: an issue repository may be
+# public, and the spec repository is private (21-coldread-47 M1).
 # Posted once per issue (the second marker prevents repeats) when an agent issue is held
 # because of its Owner gate field: an empty or invalid value (V20). The comment changes
 # updated_at, so the dot re-evaluates the issue on its next run and fixes the field (library
@@ -82,7 +84,8 @@ GATE_COMMENT = (
     "Reconciler: the Owner gate field of this agent issue is {problem}, so it is not "
     "lifted to go. Dot: set a valid value (none, pilot, money, publication), "
     "judged from the issue text; the normal "
-    "flow follows (library docs/work-system.md).\n\n" + GATE_MARKER + "\n" + RECONCILER_MARKER
+    "flow follows (work system spec, docs/work-system.md).\n\n" + GATE_MARKER + "\n"
+    + RECONCILER_MARKER
 )
 # Posted once per issue (marker) when a go at a money or publication gate is reset and
 # the newest go label carries an owner login: the owner may have set it, but the reconciler
@@ -93,7 +96,8 @@ APPROVAL_COMMENT = (
     "Reconciler: go removed. The Owner gate is {gate}, and a go label is no approval "
     "there (automation labels under the owner login too). The owner approves in a comment; "
     "the dot judges it and writes the line `Owner approval: {gate} <comment URL>`, then "
-    "sets go (library docs/work-system.md, GO).\n\n" + APPROVAL_MARKER + "\n" + RECONCILER_MARKER
+    "sets go (work system spec, docs/work-system.md, GO).\n\n" + APPROVAL_MARKER + "\n"
+    + RECONCILER_MARKER
 )
 
 HEADING = re.compile(r"^#{2,3}\s+(.+?)\s*$")
@@ -152,9 +156,10 @@ def is_formatted(sections):
 
 
 def created_by_agent(sections):
-    """Agent issues are lifted to go by this field alone. Q19 a names "Created by agent
-    + parent": the Parent field records the cause when there is one ("none" allowed),
-    it is no condition for go (5-audit-6 n3)."""
+    """The form field `Created by: agent`. Q19 a names "Created by agent + parent": the
+    Parent field records the cause when there is one ("none" allowed), it is no condition
+    for go (5-audit-6 n3). The field is body text anyone can write, so the lift to go also
+    needs an owner login as author (lifted_by_agent, 21-coldread-47 M2)."""
     return sections.get("Created by", "").strip().lower().startswith("agent")
 
 
@@ -174,10 +179,19 @@ def is_agent_issue(issue, sections):
     immutable author (user.login) counts too (fail-safe). Automation writes under the
     owner login, so for its issues only the field counts; therefore the money and
     publication gates do not depend on this test and hold on every issue (5-audit-6 m3).
-    Lifting to go uses created_by_agent() only, so an issue the agent account opened
-    for the owner is not lifted without the owner's GO."""
+    Lifting to go uses lifted_by_agent(), so an issue the agent account opened for the
+    owner is not lifted without the owner's GO."""
     author = (issue.get("user") or {}).get("login")
     return created_by_agent(sections) or not is_owner(author)
+
+
+def lifted_by_agent(issue, sections):
+    """An agent issue the reconciler may lift to go: the field `Created by: agent` and an
+    owner login as author, because automation opens agent issues under the owner login
+    (README, Gate rules). The same body from any other author (an outsider, the agent
+    account, no author) is not lifted (21-coldread-47 M2)."""
+    author = (issue.get("user") or {}).get("login")
+    return created_by_agent(sections) and is_owner(author)
 
 
 # Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
@@ -360,7 +374,8 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], edits_fn=lambda: []):
     dups = duplicate_sections(issue.get("body"))
     for name in dups:
         notes.append("VIOLATION duplicate section: " + name)
-    agent = created_by_agent(sections)  # lifts to go
+    agent = lifted_by_agent(issue, sections)  # lifts to go
+    claimed = created_by_agent(sections) and not agent  # the field without an owner author
     gated = is_agent_issue(issue, sections)  # invalid-gate comment, clarify without status
 
     # status: exactly one; compute the target, then diff against the labels
@@ -388,6 +403,10 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], edits_fn=lambda: []):
         elif gated and waiting:
             target = "clarify"
             notes.append("agent issue at %s gate without status -> clarify" % label)
+        elif claimed:
+            target = "clarify"
+            notes.append("agent field on an issue not opened by an owner login, not lifted "
+                         "-> clarify")
         else:
             # owner issue in the form without status (the form sets none): clarify
             # once, so the dot judges the owner's text for GO (state README step 6 b)
@@ -783,18 +802,22 @@ def stop_check(sources, out=print):
 class Target:
     """One issue repository of a run: its api, its name in the public log and its full
     name (only to keep it out of the log). log_name "" gives the bare `#<N>` of a run over
-    one api (run(api))."""
+    one api (run(api)). hidden: the public decision of the org list (discover passes
+    `not public`), so a private repository named like `repo-<its id>` is hidden too
+    (21-coldread-47 N2)."""
 
-    def __init__(self, api, log_name, full_name=None):
+    def __init__(self, api, log_name, full_name=None, hidden=False):
         self.api = api
         self.log_name = log_name
         self.full_name = full_name
+        self._hidden = hidden
 
     @property
     def hidden(self):
-        """True when the log must not carry the repository name (log_name is not it)."""
+        """True when the log must not carry the repository name: the repository is not public,
+        or (fail closed for a Target built by hand) log_name is not its name."""
         name = (self.full_name or "").rpartition("/")[2].lower()
-        return bool(name) and name != self.log_name
+        return self._hidden or (bool(name) and name != self.log_name)
 
     def key(self, number):
         return "%s#%d" % (self.log_name, number)
@@ -814,12 +837,20 @@ def log_name(entry):
     issue key) only when the API answer says public on both fields (`private` false and
     `visibility` public); else `repo-<id>`, the numeric repository id, or `repo-private`
     without a usable id (fail closed: missing, internal or contradicting visibility)."""
-    if entry.get("private") is False and entry.get("visibility") == "public":
+    if is_public(entry):
         return entry["name"].lower()
+    rid = _repo_id(entry)
+    return "repo-private" if rid is None else "repo-%d" % rid
+
+
+def is_public(entry):
+    """Public on both fields of the org list entry (`private` false, `visibility` public)."""
+    return entry.get("private") is False and entry.get("visibility") == "public"
+
+
+def _repo_id(entry):
     rid = entry.get("id")
-    if isinstance(rid, int) and not isinstance(rid, bool):
-        return "repo-%d" % rid
-    return "repo-private"
+    return rid if isinstance(rid, int) and not isinstance(rid, bool) else None
 
 
 def discover(reader, org, only, repo_api, out):
@@ -854,16 +885,21 @@ def discover(reader, org, only, repo_api, out):
         found.add(name.lower())
         shown = log_name(entry)
         full = "%s/%s" % (org, name)
-        targets.append(Target(repo_api(full, shown), shown, full))
+        public = is_public(entry)
+        rid = _repo_id(entry)
+        # order: public names first by name, then hidden ones by numeric id, then those
+        # without an id: the order shows no name
+        order = (not public, not public and rid is None,
+                 rid if not public and rid is not None else -1, shown)
+        targets.append((order, Target(repo_api(full, shown), shown, full, hidden=not public)))
     if bad:
         errors += 1
         out("error: %d org list entry without a usable name, skipped" % bad)
     if wanted - found:
         errors += 1
         out("error: %d --repo name(s) are no issue repository of the org" % len(wanted - found))
-    # public names first in name order, then hidden ones by id: the order shows no name
-    targets.sort(key=lambda t: (t.hidden, t.log_name))
-    return targets, errors
+    targets.sort(key=lambda pair: pair[0])
+    return [target for _, target in targets], errors
 
 
 def reconcile_issue(api, issue, dry_run, out, key=None):
@@ -938,7 +974,12 @@ ISO = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def _utc(text):
-    return datetime.datetime.strptime(text, ISO).replace(tzinfo=datetime.timezone.utc)
+    """A UTC time in ISO; a malformed value raises a fixed message, never the value itself
+    (it can come from a file of a private repository, 21-coldread-47 N1)."""
+    try:
+        return datetime.datetime.strptime(text, ISO).replace(tzinfo=datetime.timezone.utc)
+    except (TypeError, ValueError):
+        raise ValueError("time not in the form YYYY-MM-DDTHH:MM:SSZ") from None
 
 
 def edited_go(pairs):
@@ -1038,12 +1079,16 @@ def record_edit_wake(wake_api, mark, now, out):
     return True
 
 
-def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=None):
+def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=None,
+              failed=None):
     """At most one wake comment on PR #1 per run (STOP was checked before). Returns True
     when a wake is posted (or planned in a dry run). issues: the open issues read through api
     (one repository, bare `#<N>`); pairs: [(Target, issue)] of every issue repository instead
     (item 21). reader reads the ledger in state (default api); wake_api reads and writes
-    dot-wake."""
+    dot-wake. failed: a list that gets the key of every candidate whose change read failed
+    (logged, then the next candidate runs; run() counts them as errors). Every other read
+    error raises."""
+    failed = [] if failed is None else failed
     now = now or datetime.datetime.now(datetime.timezone.utc).strftime(ISO)
     if pairs is None:
         target = Target(api, "")
@@ -1080,10 +1125,13 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
     for key, target, number in candidates:  # one GraphQL read per candidate, until one wakes
         try:
             changes = target.api.recent_changes(number)
-        except ERRORS as exc:  # the text of a hidden repository's error never reaches the log
-            if not target.hidden:
-                raise
-            raise ApiError("go issue %s: %s" % (key, target.error_text(exc))) from None
+        except ERRORS as exc:
+            # counted, and the next candidate still runs: one unreadable issue must not hide
+            # an owner edit in another repository (21-coldread-47 M3). error_text keeps the
+            # text of a hidden repository's error out of the log.
+            failed.append(key)
+            out("wake: error: go issue %s: %s" % (key, target.error_text(exc)))
+            continue
         since = [login for when, login in changes
                  if _utc(when) > _utc(reference)]  # comments, close, title: not in the list
         if not since:
@@ -1107,15 +1155,19 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
         out("wake: no change by another known account since the last wake, no wake")
     elif dot_seen:
         out("wake: every change since the last wake was made by the dot's account, no wake")
+    elif failed:
+        out("wake: no readable go issue changed by another account, no wake")
     else:
         out("wake: no body edit or label change since the last wake, no wake")
     return False
 
 
-def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, reader=None):
+def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, reader=None,
+        prior_errors=0):
     """Reconcile all open issues of every target, then the edit wake (when wake_api is
     given). Returns (violations, errors). targets: [Target] (item 21; default: api alone,
-    keys `#<N>`); reader reads the ledger for the wake (default api).
+    keys `#<N>`); reader reads the ledger for the wake (default api). prior_errors: errors
+    counted before the run (discovery), included in the summary and the result.
 
     One list read per target (open_issues). A target whose list cannot be read is skipped
     whole: no label of it is touched on partial data, the run counts it as unreadable and
@@ -1125,7 +1177,8 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
     if targets is None:
         targets = [Target(api, "")]
     pairs = []
-    changed = violations = errors = unreadable = 0
+    changed = violations = unreadable = 0
+    errors = prior_errors
     for target in targets:
         try:
             issues = [i for i in target.api.open_issues() if "pull_request" not in i]
@@ -1147,11 +1200,14 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
             changed += c
             violations += v
     if wake_api is not None:
+        failed = []
         try:
-            wake_step(api, wake_api, None, dry_run, out, now, pairs=pairs, reader=reader or api)
+            wake_step(api, wake_api, None, dry_run, out, now, pairs=pairs, reader=reader or api,
+                      failed=failed)
         except ERRORS as exc:
             errors += 1
             out("wake: error: %s" % exc)
+        errors += len(failed)
     out("summary: repos=%d unreadable=%d open=%d changed=%d violations=%d errors=%d%s" % (
         len(targets), unreadable, len(pairs), changed, violations, errors,
         " (dry-run)" if dry_run else ""))
@@ -1179,7 +1235,8 @@ def main(argv=None, out=print, make_api=None):
     else:
         secret = os.environ.get("LIBRARY_TOKEN", "")
         if not secret:
-            out("skip: LIBRARY_TOKEN secret not set (see docs/owner-setup.md in library)")
+            out("skip: LIBRARY_TOKEN secret not set "
+                "(see docs/owner-setup.md of the work system spec)")
             return 0
         # LIBRARY_TOKEN: the org list, the issues of every issue repository and the ledger
         # (Contents read on state; without it: cannot verify STOP, do nothing).
@@ -1205,11 +1262,10 @@ def main(argv=None, out=print, make_api=None):
         return 1
     try:
         _, errors = run(None, dry_run=args.dry_run, out=out, wake_api=wake_api,
-                        targets=targets, reader=reader)
+                        targets=targets, reader=reader, prior_errors=list_errors)
     except ERRORS as exc:
         out("error: %s" % exc)
         return 1
-    errors += list_errors
     # Violations are reported in the log, not fatal: a red run would only add noise.
     # Write errors are: the run turns red after all issues were tried.
     return 1 if errors else 0
