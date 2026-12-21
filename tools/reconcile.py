@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Label reconciler for the work queue in perpetua-labs/library.
+"""Label reconciler for the work queue in every issue repository of perpetua-labs.
 
 Enforces the label invariants of the work system (library docs/work-system.md)
-on open issues and fixes what it can. Standard library only.
+on the open issues of every issue repository of the org (item 21: every repository with
+Issues on that is not archived, the same set as command repo-list of the state README) and
+fixes what it can. Standard library only.
 
-The logs of this repository are public: output contains issue numbers, label
-names and counts only, never titles, bodies or comments.
+The logs of this repository are public: output contains issue keys, label names and counts
+only, never titles, bodies or comments. An issue key names the repository only when the org
+list says it is public; any other repository is named `repo-<id>` (its numeric GitHub id,
+which tells nothing to anyone without access), and its errors show type and HTTP status
+only (log_name, Target).
 
 After the labels it wakes the dot at most once (comment `wake` on dot-wake PR #1) when an
 open `go` issue got a body edit or label change after the newest wake (owner Q50 part 2;
@@ -19,9 +24,10 @@ perpetua-labs/state; when either has STOP or cannot be read, it does nothing
 An error on one issue is logged and the run continues; the exit code is 1 then.
 
 Usage:
-  reconcile.py [--dry-run] [--gh] [--repo OWNER/NAME]
+  reconcile.py [--dry-run] [--gh] [--org ORG] [--repo NAME ...]
     --dry-run  plan only, write nothing
     --gh       use the gh CLI as transport (local runs) instead of LIBRARY_TOKEN
+    --repo     only these issue repositories of the org (repeatable; NAME or ORG/NAME)
 """
 
 import argparse
@@ -62,7 +68,7 @@ REQUIRED_SECTIONS = [
 RECONCILER_MARKER = "<!-- reconciler -->"
 RAW_COMMENT = (
     "Reconciler: removed status label(s) {labels} - this issue is not formatted yet "
-    "(docs/work-system.md, raw issues carry no status label). The formatting agent "
+    "(library docs/work-system.md, raw issues carry no status label). The formatting agent "
     "treats a status label set by the owner as the owner's intent and sets it again after "
     "formatting.\n\n"
     + RECONCILER_MARKER
@@ -76,7 +82,7 @@ GATE_COMMENT = (
     "Reconciler: the Owner gate field of this agent issue is {problem}, so it is not "
     "lifted to go. Dot: set a valid value (none, pilot, money, publication), "
     "judged from the issue text; the normal "
-    "flow follows (docs/work-system.md).\n\n" + GATE_MARKER + "\n" + RECONCILER_MARKER
+    "flow follows (library docs/work-system.md).\n\n" + GATE_MARKER + "\n" + RECONCILER_MARKER
 )
 # Posted once per issue (marker) when a go at a money or publication gate is reset and
 # the newest go label carries an owner login: the owner may have set it, but the reconciler
@@ -87,7 +93,7 @@ APPROVAL_COMMENT = (
     "Reconciler: go removed. The Owner gate is {gate}, and a go label is no approval "
     "there (automation labels under the owner login too). The owner approves in a comment; "
     "the dot judges it and writes the line `Owner approval: {gate} <comment URL>`, then "
-    "sets go (docs/work-system.md, GO).\n\n" + APPROVAL_MARKER + "\n" + RECONCILER_MARKER
+    "sets go (library docs/work-system.md, GO).\n\n" + APPROVAL_MARKER + "\n" + RECONCILER_MARKER
 )
 
 HEADING = re.compile(r"^#{2,3}\s+(.+?)\s*$")
@@ -551,12 +557,29 @@ class ApiError(Exception):
         self.status = status
 
 
-class HttpApi:
-    """GitHub REST over urllib with a token (used in Actions)."""
+def _redact(path, repo, log_name):
+    """path without query; when log_name is set and differs from the repository name, every
+    path segment equal to that name (any case) reads <log_name>. Whole segments only, so the
+    text around it tells nothing about the name."""
+    where = path.split("?")[0]
+    name = repo.rpartition("/")[2].lower()
+    if log_name is None or not name or name == log_name:
+        return where
+    return "/".join("<%s>" % log_name if seg.lower() == name else seg
+                    for seg in where.split("/"))
 
-    def __init__(self, repo, token):
+
+class HttpApi:
+    """GitHub REST over urllib with a token (used in Actions). log_name: the name of the
+    repository in the public log (Target); error texts use it instead of the real name."""
+
+    def __init__(self, repo, token, log_name=None):
         self.repo = repo
         self.token = token
+        self.log_name = log_name
+
+    def _where(self, path):
+        return _redact(path, self.repo, self.log_name)
 
     def _call(self, method, path, payload=None):
         url = path if path.startswith("https://") else "https://api.github.com/" + path
@@ -570,11 +593,11 @@ class HttpApi:
                 body = resp.read()
                 link = resp.headers.get("Link", "")
         except urllib.error.HTTPError as exc:
-            raise ApiError("HTTP %s on %s %s" % (exc.code, method, path.split("?")[0]),
+            raise ApiError("HTTP %s on %s %s" % (exc.code, method, self._where(path)),
                            exc.code) from None
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             # network error or timeout; the type name only, no request content
-            raise ApiError("%s on %s %s" % (type(exc).__name__, method, path.split("?")[0])) from None
+            raise ApiError("%s on %s %s" % (type(exc).__name__, method, self._where(path))) from None
         return (json.loads(body) if body else None), link
 
     def _paged(self, path):
@@ -587,7 +610,14 @@ class HttpApi:
         return out
 
     def open_issues(self):
+        """The one list read of a repository per reconcile (one request per 100 open issues
+        and PRs)."""
         return self._paged("repos/%s/issues?state=open&per_page=100" % self.repo)
+
+    def org_repos(self, org):
+        """The org repository list, the same read as command repo-list of the state README
+        (one request per 100 repositories)."""
+        return self._paged("orgs/%s/repos?type=all&per_page=100" % org)
 
     def events(self, number):
         return self._paged("repos/%s/issues/%d/events?per_page=100" % (self.repo, number))
@@ -661,8 +691,9 @@ class HttpApi:
 class GhApi(HttpApi):
     """Same interface over the gh CLI (local runs, no token handling here)."""
 
-    def __init__(self, repo):
+    def __init__(self, repo, log_name=None):
         self.repo = repo
+        self.log_name = log_name
 
     def _gh(self, args, payload=None, lines=False):
         cmd = ["gh", "api"] + args
@@ -673,7 +704,7 @@ class GhApi(HttpApi):
         if res.returncode != 0:
             # gh names the HTTP status on API errors; no response content is kept
             code = re.search(r"HTTP (\d{3})", res.stderr or "")
-            raise ApiError("gh api failed on " + args[-1].split("?")[0],
+            raise ApiError("gh api failed on " + self._where(args[-1]),
                            int(code.group(1)) if code else None)
         if lines:
             return [json.loads(line) for line in res.stdout.splitlines() if line.strip()]
@@ -749,9 +780,97 @@ def stop_check(sources, out=print):
     return "ok"
 
 
-def reconcile_issue(api, issue, dry_run, out):
-    """Plan and apply one issue. Returns (changed 0 or 1, violations)."""
+class Target:
+    """One issue repository of a run: its api, its name in the public log and its full
+    name (only to keep it out of the log). log_name "" gives the bare `#<N>` of a run over
+    one api (run(api))."""
+
+    def __init__(self, api, log_name, full_name=None):
+        self.api = api
+        self.log_name = log_name
+        self.full_name = full_name
+
+    @property
+    def hidden(self):
+        """True when the log must not carry the repository name (log_name is not it)."""
+        name = (self.full_name or "").rpartition("/")[2].lower()
+        return bool(name) and name != self.log_name
+
+    def key(self, number):
+        return "%s#%d" % (self.log_name, number)
+
+    def error_text(self, exc):
+        """Error text for the log: the message for a public repository (it carries paths and
+        statuses, never content); for a hidden one only type and HTTP status, so no message
+        can leak the name, whatever raised it."""
+        if not self.hidden:
+            return str(exc)
+        status = getattr(exc, "status", None)
+        return type(exc).__name__ + (" HTTP %d" % status if isinstance(status, int) else "")
+
+
+def log_name(entry):
+    """Name of a repository of the org list in the public log: the lower-case name (as in the
+    issue key) only when the API answer says public on both fields (`private` false and
+    `visibility` public); else `repo-<id>`, the numeric repository id, or `repo-private`
+    without a usable id (fail closed: missing, internal or contradicting visibility)."""
+    if entry.get("private") is False and entry.get("visibility") == "public":
+        return entry["name"].lower()
+    rid = entry.get("id")
+    if isinstance(rid, int) and not isinstance(rid, bool):
+        return "repo-%d" % rid
+    return "repo-private"
+
+
+def discover(reader, org, only, repo_api, out):
+    """The issue repositories of org, as command repo-list of the state README: every entry
+    of the org list with has_issues true and archived false (one list read). only: names
+    from --repo (NAME or ORG/NAME, any case); empty means all. repo_api(full name, log name)
+    makes the api of one repository. Returns (targets, errors). A failed list read raises
+    (the caller does nothing then); an entry without a usable name and a --repo name that is
+    no issue repository are counted as errors, never named."""
+    errors = 0
+    wanted = set()  # with --repo names, only these, even when every one is refused
+    for name in only:
+        owner, _, rest = name.rpartition("/")
+        if owner and owner.lower() != org.lower():
+            errors += 1
+            out("error: a --repo name of another owner, refused")
+            continue
+        wanted.add(rest.lower())
+    found, targets, bad = set(), [], 0
+    for entry in reader.org_repos(org):
+        if not isinstance(entry, dict):
+            bad += 1
+            continue
+        name = entry.get("name")
+        if not isinstance(name, str) or not name or "/" in name:
+            bad += 1
+            continue
+        if entry.get("has_issues") is not True or entry.get("archived") is not False:
+            continue
+        if only and name.lower() not in wanted:
+            continue
+        found.add(name.lower())
+        shown = log_name(entry)
+        full = "%s/%s" % (org, name)
+        targets.append(Target(repo_api(full, shown), shown, full))
+    if bad:
+        errors += 1
+        out("error: %d org list entry without a usable name, skipped" % bad)
+    if wanted - found:
+        errors += 1
+        out("error: %d --repo name(s) are no issue repository of the org" % len(wanted - found))
+    # public names first in name order, then hidden ones by id: the order shows no name
+    targets.sort(key=lambda t: (t.hidden, t.log_name))
+    return targets, errors
+
+
+def reconcile_issue(api, issue, dry_run, out, key=None):
+    """Plan and apply one issue. Returns (changed 0 or 1, violations). key: the issue key
+    in the log (default `#<N>`)."""
     number = issue["number"]
+    key = key or "#%d" % number
     cache = {}
 
     def events_fn():
@@ -772,15 +891,15 @@ def reconcile_issue(api, issue, dry_run, out):
     actions, notes = plan_issue(issue, events_fn, comments_fn, edits_fn)
     violations = 0
     for note in notes:
-        out("#%d %s" % (number, note))
+        out("%s %s" % (key, note))
         if note.startswith("VIOLATION"):
             violations += 1
     if not actions:
         return 0, violations
     adds = [a[1] for a in actions if a[0] == "add"]
     removes = [a[1] for a in actions if a[0] == "remove"]
-    out("#%d %s add=[%s] remove=[%s]" % (
-        number, "plan" if dry_run else "fix", ",".join(adds), ",".join(removes)))
+    out("%s %s add=[%s] remove=[%s]" % (
+        key, "plan" if dry_run else "fix", ",".join(adds), ",".join(removes)))
     if not dry_run:
         for name in removes:
             api.remove_label(number, name)
@@ -812,6 +931,7 @@ WAKE_STATE_PATH = "state/last-wake.json"  # {"last_wake", "source", "count"}, wr
 EDIT_WAKE_PATH = "state/edit-wake.json"  # {"edit_wake", "count"}, written by the reconciler
 DOT_LOGIN = "perpetua-git"
 LEDGER_REPO = "perpetua-labs/state"
+ORG = "perpetua-labs"  # the issue repositories are discovered in this org at runtime
 LEDGER_PATH = ".credo/process/state.json"  # "lock": null when free (state README)
 LEDGER_LEASE_TOLERANCE = datetime.timedelta(minutes=2)  # LEASE_TOLERANCE in state tools/ledger.py
 ISO = "%Y-%m-%dT%H:%M:%SZ"
@@ -821,13 +941,13 @@ def _utc(text):
     return datetime.datetime.strptime(text, ISO).replace(tzinfo=datetime.timezone.utc)
 
 
-def edited_go(issues):
-    """[(updated_at, number)] of the open go issues, newest first (updated_at changes on
-    a body edit, a label change and a comment)."""
-    found = [(i["updated_at"], i["number"]) for i in issues
+def edited_go(pairs):
+    """[(updated_at, key, target, number)] of the open go issues of [(target, issue)], newest
+    first (updated_at changes on a body edit, a label change and a comment)."""
+    found = [(i["updated_at"], t.key(i["number"]), t, i["number"]) for t, i in pairs
              if "pull_request" not in i and i.get("updated_at")
              and any(lbl.get("name") == "go" for lbl in i.get("labels", []))]
-    return sorted(found, reverse=True)
+    return sorted(found, key=lambda f: (f[0], f[1]), reverse=True)
 
 
 def read_ledger(api):
@@ -918,12 +1038,18 @@ def record_edit_wake(wake_api, mark, now, out):
     return True
 
 
-def wake_step(api, wake_api, issues, dry_run, out, now=None):
+def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=None):
     """At most one wake comment on PR #1 per run (STOP was checked before). Returns True
-    when a wake is posted (or planned in a dry run). api reads the library and state,
-    wake_api reads and writes dot-wake."""
+    when a wake is posted (or planned in a dry run). issues: the open issues read through api
+    (one repository, bare `#<N>`); pairs: [(Target, issue)] of every issue repository instead
+    (item 21). reader reads the ledger in state (default api); wake_api reads and writes
+    dot-wake."""
     now = now or datetime.datetime.now(datetime.timezone.utc).strftime(ISO)
-    go_edits = edited_go(issues)
+    if pairs is None:
+        target = Target(api, "")
+        pairs = [(target, issue) for issue in issues]
+    reader = reader or api
+    go_edits = edited_go(pairs)
     if not go_edits:
         out("wake: no open go issue")
         return False
@@ -931,7 +1057,7 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
     if newest_pr is not None and _utc(newest_pr) > _utc(now) - WAKE_DEBOUNCE:
         out("wake: PR #%d had a comment in the last 5 min, next run" % WAKE_PR)
         return False
-    ledger = read_ledger(api)
+    ledger = read_ledger(reader)
     edit_mark = read_edit_wake(wake_api)
     marks = [mark for mark in (last_wake_time(wake_api), edit_mark["time"], newest_pr,
                                newest_run_time(ledger)) if mark]
@@ -942,7 +1068,8 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
     reference = max(marks, key=_utc)
     # candidates: go issues updated after the reference, newest first. updated_at also moves
     # on comments; the actor read below decides on body edits and label changes only.
-    candidates = [(when, number) for when, number in go_edits if _utc(when) > _utc(reference)]
+    candidates = [(key, target, number) for when, key, target, number in go_edits
+                  if _utc(when) > _utc(reference)]
     if not candidates:
         out("wake: no go issue changed since the last wake")
         return False
@@ -950,13 +1077,19 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
         out("wake: ledger lock held, no wake")
         return False
     dot_seen = unknown_seen = False
-    for _, number in candidates:  # one GraphQL read per candidate, until one wakes
-        since = [login for when, login in api.recent_changes(number)
+    for key, target, number in candidates:  # one GraphQL read per candidate, until one wakes
+        try:
+            changes = target.api.recent_changes(number)
+        except ERRORS as exc:  # the text of a hidden repository's error never reaches the log
+            if not target.hidden:
+                raise
+            raise ApiError("go issue %s: %s" % (key, target.error_text(exc))) from None
+        since = [login for when, login in changes
                  if _utc(when) > _utc(reference)]  # comments, close, title: not in the list
         if not since:
             continue
         if any(login is not None and login.lower() != DOT_LOGIN for login in since):
-            out("wake: go issue #%d changed by another account since the last wake" % number)
+            out("wake: go issue %s changed by another account since the last wake" % key)
             if dry_run:
                 out("wake: plan comment on PR #%d (dry-run)" % WAKE_PR)
                 return True
@@ -965,10 +1098,10 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
             record_edit_wake(wake_api, edit_mark, now, out)
             return True
         if None in since:  # unknown actor: never wake on a guess
-            out("wake: go issue #%d, actor of a change unknown, not counted" % number)
+            out("wake: go issue %s, actor of a change unknown, not counted" % key)
             unknown_seen = True
         if any(login is not None for login in since):
-            out("wake: go issue #%d, changes by the dot's account only" % number)
+            out("wake: go issue %s, changes by the dot's account only" % key)
             dot_seen = True
     if unknown_seen:
         out("wake: no change by another known account since the last wake, no wake")
@@ -979,68 +1112,104 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
     return False
 
 
-def run(api, dry_run=False, out=print, wake_api=None, now=None):
-    """Reconcile all open issues, then the edit wake (when wake_api is given).
-    Returns (violations, errors).
+def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, reader=None):
+    """Reconcile all open issues of every target, then the edit wake (when wake_api is
+    given). Returns (violations, errors). targets: [Target] (item 21; default: api alone,
+    keys `#<N>`); reader reads the ledger for the wake (default api).
 
-    An error on one issue is logged and counted; the other issues still run.
+    One list read per target (open_issues). A target whose list cannot be read is skipped
+    whole: no label of it is touched on partial data, the run counts it as unreadable and
+    as an error (red). An error on one issue is logged and counted; the other issues still
+    run. The edit wake uses the targets that were read: a wake only adds work.
     """
-    issues = [i for i in api.open_issues() if "pull_request" not in i]
-    changed = violations = errors = 0
-    for issue in sorted(issues, key=lambda i: i["number"]):
+    if targets is None:
+        targets = [Target(api, "")]
+    pairs = []
+    changed = violations = errors = unreadable = 0
+    for target in targets:
         try:
-            c, v = reconcile_issue(api, issue, dry_run, out)
+            issues = [i for i in target.api.open_issues() if "pull_request" not in i]
         except ERRORS as exc:
             errors += 1
-            out("#%d error: %s" % (issue["number"], exc))
+            unreadable += 1
+            out("%s error: issue list unreadable, repository skipped (%s)"
+                % (target.log_name or "repository", target.error_text(exc)))
             continue
-        changed += c
-        violations += v
+        for issue in sorted(issues, key=lambda i: i["number"]):
+            pairs.append((target, issue))
+            key = target.key(issue["number"])
+            try:
+                c, v = reconcile_issue(target.api, issue, dry_run, out, key)
+            except ERRORS as exc:
+                errors += 1
+                out("%s error: %s" % (key, target.error_text(exc)))
+                continue
+            changed += c
+            violations += v
     if wake_api is not None:
         try:
-            wake_step(api, wake_api, issues, dry_run, out, now)
+            wake_step(api, wake_api, None, dry_run, out, now, pairs=pairs, reader=reader or api)
         except ERRORS as exc:
             errors += 1
             out("wake: error: %s" % exc)
-    out("summary: open=%d changed=%d violations=%d errors=%d%s" % (
-        len(issues), changed, violations, errors, " (dry-run)" if dry_run else ""))
+    out("summary: repos=%d unreadable=%d open=%d changed=%d violations=%d errors=%d%s" % (
+        len(targets), unreadable, len(pairs), changed, violations, errors,
+        " (dry-run)" if dry_run else ""))
     return violations, errors
 
 
 def main(argv=None, out=print, make_api=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--repo", default=os.environ.get("LIBRARY_REPO", "perpetua-labs/library"))
+    parser.add_argument("--org", default=ORG)
+    parser.add_argument("--repo", action="append", default=[],
+                        help="only this issue repository of the org (repeatable)")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--gh", action="store_true")
     args = parser.parse_args(argv)
-    if make_api is not None:  # tests
-        api, stop_api = make_api(args.repo)
-        sources = [(repo, stop_api) for repo in STOP_REPOS]
-        wake_api = stop_api
+    if make_api is not None:  # tests: (reader, dot-wake api, repo_api(full name, log name))
+        reader, wake_api, repo_api = make_api()
+        sources = [(repo, wake_api) for repo in STOP_REPOS]
     elif args.gh:
-        api = GhApi(args.repo)
-        sources = [(repo, api) for repo in STOP_REPOS]
+        reader = GhApi(LEDGER_REPO)
+        sources = [(repo, reader) for repo in STOP_REPOS]
         wake_api = GhApi(WAKE_REPO)
+
+        def repo_api(full, shown):
+            return GhApi(full, shown)
     else:
-        token = os.environ.get("LIBRARY_TOKEN", "")
-        if not token:
+        secret = os.environ.get("LIBRARY_TOKEN", "")
+        if not secret:
             out("skip: LIBRARY_TOKEN secret not set (see docs/owner-setup.md in library)")
             return 0
-        api = HttpApi(args.repo, token)
-        # dot-wake is read with the workflow token, state with LIBRARY_TOKEN
-        # (needs Contents read on state; without it: cannot verify, do nothing).
-        own = HttpApi(STOP_REPOS[0], os.environ.get("DOT_WAKE_TOKEN") or token)
-        sources = [(STOP_REPOS[0], own), (STOP_REPOS[1], api)]
+        # LIBRARY_TOKEN: the org list, the issues of every issue repository and the ledger
+        # (Contents read on state; without it: cannot verify STOP, do nothing).
+        reader = HttpApi(LEDGER_REPO, secret)
+        # dot-wake is read with the workflow token
+        own = HttpApi(STOP_REPOS[0], os.environ.get("DOT_WAKE_TOKEN") or secret)
+        sources = [(STOP_REPOS[0], own), (STOP_REPOS[1], reader)]
         wake_api = own  # the wake comment on PR #1 needs the workflow token (write)
+
+        def repo_api(full, shown):
+            return HttpApi(full, secret, shown)
     state = stop_check(sources, out)
     if state != "ok":
         # STOP is wanted (green); cannot verify with a set token is a setup fault (red)
         return 1 if state == "unverified" else 0
     try:
-        _, errors = run(api, dry_run=args.dry_run, out=out, wake_api=wake_api)
+        targets, list_errors = discover(reader, args.org, args.repo, repo_api, out)
+    except ERRORS as exc:  # no org list: nothing is reconciled (fail closed)
+        out("error: org repository list unreadable, nothing reconciled (%s)" % exc)
+        return 1
+    if not targets:
+        out("error: no issue repository found in the org, nothing reconciled")
+        return 1
+    try:
+        _, errors = run(None, dry_run=args.dry_run, out=out, wake_api=wake_api,
+                        targets=targets, reader=reader)
     except ERRORS as exc:
         out("error: %s" % exc)
         return 1
+    errors += list_errors
     # Violations are reported in the log, not fatal: a red run would only add noise.
     # Write errors are: the run turns red after all issues were tried.
     return 1 if errors else 0
