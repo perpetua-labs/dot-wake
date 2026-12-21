@@ -155,6 +155,39 @@ def is_formatted(sections):
     return all(name in sections for name in REQUIRED_SECTIONS)
 
 
+# A system backlog: an issue whose body automation maintains by this marker line, so it is no
+# work item. Two conditions (item 21): the body holds the marker as a line of its own (trailing
+# blanks and CR allowed, nothing before it) outside a fenced code block, so quoting the marker in
+# prose or code never counts; and the issue author is an owner login, so nobody else can exempt
+# an issue by adding the line to its body.
+BACKLOG_MARKER = "<!-- perpetua-labs-security-backlog -->"
+# CommonMark fence: up to 3 spaces, then at least 3 backticks or at least 3 tildes, then the rest
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+
+
+def has_backlog_marker(body):
+    """The marker line outside a fenced code block. Fences as in CommonMark: an opening backtick
+    fence has no backtick in its info string; a fence closes only with the same character, at
+    least as long, and nothing but blanks after it; an unclosed fence runs to the end."""
+    fence = None
+    for line in _lf(body).split("\n"):
+        match = FENCE.match(line)
+        if fence is None:
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                fence = match.group(1)
+            elif line.rstrip() == BACKLOG_MARKER:
+                return True
+        elif (match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence)
+              and not match.group(2).strip()):
+            fence = None
+    return False
+
+
+def is_backlog(issue):
+    """A system backlog: the marker line (has_backlog_marker) in an issue an owner login opened."""
+    return has_backlog_marker(issue.get("body")) and is_owner((issue.get("user") or {}).get("login"))
+
+
 def created_by_agent(sections):
     """The form field `Created by: agent`. Q19 a names "Created by agent + parent": the
     Parent field records the cause when there is one ("none" allowed), it is no condition
@@ -362,6 +395,9 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], edits_fn=lambda: []):
     prios = [name for name in labels if name in PRIORITIES]
     actions, notes = [], []
 
+    if is_backlog(issue):
+        # a system backlog is no work item: no label rule, no comment, no violation
+        return actions, ["system backlog, skipped"]
     if not is_formatted(sections):
         notes.append("raw")
         if status:
@@ -984,9 +1020,10 @@ def _utc(text):
 
 def edited_go(pairs):
     """[(updated_at, key, target, number)] of the open go issues of [(target, issue)], newest
-    first (updated_at changes on a body edit, a label change and a comment)."""
+    first (updated_at changes on a body edit, a label change and a comment). A system backlog
+    (is_backlog) never wakes: its body is rewritten by automation and it is no work item."""
     found = [(i["updated_at"], t.key(i["number"]), t, i["number"]) for t, i in pairs
-             if "pull_request" not in i and i.get("updated_at")
+             if "pull_request" not in i and i.get("updated_at") and not is_backlog(i)
              and any(lbl.get("name") == "go" for lbl in i.get("labels", []))]
     return sorted(found, key=lambda f: (f[0], f[1]), reverse=True)
 
