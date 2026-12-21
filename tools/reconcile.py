@@ -186,12 +186,12 @@ def is_agent_issue(issue, sections):
 
 
 def lifted_by_agent(issue, sections):
-    """An agent issue the reconciler may lift to go: the field `Created by: agent` and an
-    owner login as author, because automation opens agent issues under the owner login
-    (README, Gate rules). The same body from any other author (an outsider, the agent
-    account, no author) is not lifted (21-coldread-47 M2)."""
+    """An agent issue the reconciler may lift to go: the field `Created by: agent` and, as
+    author, an owner login or the dot's account (DOT_LOGIN), the two logins automation
+    opens agent issues under (README, Gate rules). The same body from any other author
+    (an outsider, no author) is not lifted (21-coldread-47 M2)."""
     author = (issue.get("user") or {}).get("login")
-    return created_by_agent(sections) and is_owner(author)
+    return created_by_agent(sections) and (is_owner(author) or author == DOT_LOGIN)
 
 
 # Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
@@ -405,7 +405,7 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], edits_fn=lambda: []):
             notes.append("agent issue at %s gate without status -> clarify" % label)
         elif claimed:
             target = "clarify"
-            notes.append("agent field on an issue not opened by an owner login, not lifted "
+            notes.append("agent field on an issue not opened by an owner login or the dot account, not lifted "
                          "-> clarify")
         else:
             # owner issue in the form without status (the form sets none): clarify

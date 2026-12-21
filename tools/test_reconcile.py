@@ -606,12 +606,15 @@ class PlanTests(unittest.TestCase):
         for author in ("some-outsider", None):
             actions, notes = self.plan(issue(45, ["chore"], text=text, author=author))
             self.assertEqual(actions, [("add", "clarify")], author)
-            self.assertIn("agent field on an issue not opened by an owner login, not lifted "
+            self.assertIn("agent field on an issue not opened by an owner login or the dot account, not lifted "
                           "-> clarify", notes)
             actions, _ = self.plan(issue(46, ["clarify", "chore"], text=text, author=author))
             self.assertEqual(actions, [], author)
         # the same body under the owner login is lifted
         actions, _ = self.plan(issue(47, ["clarify", "chore"], text=text, author=OWNER.upper()))
+        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
+        # and under the dot's account, which opens chore issues (DOT_LOGIN)
+        actions, _ = self.plan(issue(48, ["clarify", "chore"], text=text, author="perpetua-git"))
         self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
 
     def test_owner_issue_in_clarify_stays(self):
