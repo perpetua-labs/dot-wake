@@ -12,11 +12,12 @@
 # (the secret is set but lacks a permission: a setup fault, never a silent green).
 #
 # Edit wake: after the labels, an open go issue with a body edit or label change after the
-# newest wake (last-wake file of dot-wake, newest comment on PR #1 or newest ledger run) gets
-# one wake comment there (at most one per run, none while PR #1 had a comment in the last
-# 5 minutes, none under STOP, none while the ledger lock in state is held and not stale, none
-# when the changes since the last wake were all made by the dot's account, none when the
-# actor of a change is unknown), written with the workflow token.
+# newest wake (last-wake file of dot-wake, the reconciler's own edit-wake file, newest comment
+# on PR #1 or newest ledger run) by a known account other than the dot's gets one wake comment
+# there (at most one per run, none while PR #1 had a comment in the last 5 minutes, none under
+# STOP, none while the ledger lock in state is held and not stale; changes by the dot's account
+# or by an unknown actor never wake), written with the workflow token. After the comment its
+# time is written to state/edit-wake.json on main of this repository (not in a dry run).
 #
 # Trigger: the dot dispatches this workflow at the start of every run (library
 # docs/work-system.md); the schedule is only a fallback (GitHub may delay or skip it).
@@ -33,9 +34,11 @@ on:
         default: false
 
 # issues/pull-requests write: the edit wake posts the comment `wake` on PR #1 of this
-# repository (tools/reconcile.py, wake_step; owner Q50 part 2).
+# repository (tools/reconcile.py, wake_step; owner Q50 part 2). contents write: the edit wake
+# records its time in state/edit-wake.json of this repository (13-audit-9 N1); a commit made
+# with the workflow token starts no other workflow.
 permissions:
-  contents: read
+  contents: write
   issues: write
   pull-requests: write
 
@@ -56,7 +59,7 @@ jobs:
           LIBRARY_TOKEN: ${{ secrets.LIBRARY_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
           # STOP check (dot-wake and state) runs in reconcile.py before any write;
-          # the same token posts the edit wake on PR #1.
+          # the same token posts the edit wake on PR #1 and writes state/edit-wake.json.
           DOT_WAKE_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail

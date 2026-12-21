@@ -491,27 +491,29 @@ def _edit_nodes(graphql, repo, number):
     raise ApiError("too many body edit pages on issue %d" % number)
 
 
-# Newest change of one issue (owner Q50 part 2, A8-2): the newest body edit or label change,
-# one GraphQL call. Comments, close, reopen and title changes are not asked for: they never wake.
-LAST_CHANGE_QUERY = (
+# Recent changes of one issue (owner Q50 part 2, A8-2, 13-audit-9 N2): the newest
+# RECENT_CHANGES body edits and the newest RECENT_CHANGES label changes, one GraphQL call per
+# issue (bounded cost). Comments, close, reopen and title changes are not asked for: they never
+# wake. More than RECENT_CHANGES changes of one kind since the last wake: only the newest are read.
+RECENT_CHANGES = 50
+RECENT_CHANGES_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) {"
     " repository(owner: $owner, name: $name) { issue(number: $number) {"
-    " userContentEdits(last: 1) { nodes { editedAt editor { login } } }"
-    " timelineItems(last: 1, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) { nodes { __typename"
+    " userContentEdits(last: %d) { nodes { editedAt editor { login } } }"
+    " timelineItems(last: %d, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) { nodes { __typename"
     " ... on LabeledEvent { createdAt actor { login } }"
     " ... on UnlabeledEvent { createdAt actor { login } } } } } } }"
-)
+) % (RECENT_CHANGES, RECENT_CHANGES)
 
 
-def _last_change(graphql, repo, number):
-    """(time, login) of the newest body edit or label change of an issue. time is None when
-    there is none; login is None when the actor is unknown (no actor, or two accounts at the
-    same newest time)."""
+def _recent_changes(graphql, repo, number):
+    """[(time, login)] of the recent body edits and label changes of an issue, any order.
+    login is None when the actor is unknown (no actor, a deleted account)."""
     owner, _, name = repo.partition("/")
-    data = graphql({"query": LAST_CHANGE_QUERY, "variables": {
+    data = graphql({"query": RECENT_CHANGES_QUERY, "variables": {
         "owner": owner, "name": name, "number": number}})
     if not isinstance(data, dict) or data.get("errors"):
-        raise ApiError("GraphQL read of the last change failed on issue %d" % number)
+        raise ApiError("GraphQL read of the recent changes failed on issue %d" % number)
     issue = ((data.get("data") or {}).get("repository") or {}).get("issue")
     if not isinstance(issue, dict):
         raise ApiError("GraphQL answer without issue %d" % number)
@@ -520,14 +522,7 @@ def _last_change(graphql, repo, number):
         entries.append((node.get("editedAt"), (node.get("editor") or {}).get("login")))
     for node in (issue.get("timelineItems") or {}).get("nodes") or []:
         entries.append((node.get("createdAt"), (node.get("actor") or {}).get("login")))
-    entries = [(when, login) for when, login in entries if when]
-    if not entries:
-        return None, None
-    newest = max(when for when, _ in entries)
-    logins = {login for when, login in entries if when == newest}
-    if len(logins) != 1 or None in logins:
-        return newest, None
-    return newest, logins.pop()
+    return [(when, login) for when, login in entries if when]
 
 
 def _file_text(answer):
@@ -539,6 +534,15 @@ def _file_text(answer):
         return base64.b64decode(answer["content"]).decode("utf-8")
     except ValueError:  # binascii.Error and UnicodeDecodeError are ValueError
         raise ApiError("file content is not base64 UTF-8 text") from None
+
+
+def _put_payload(text, message, sha):
+    """Body of a contents API write on main; sha names the blob it replaces (None: new file)."""
+    payload = {"message": message, "branch": "main",
+               "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
+    if sha:
+        payload["sha"] = sha
+    return payload
 
 
 class ApiError(Exception):
@@ -628,15 +632,27 @@ class HttpApi:
             raise ApiError("unexpected comments answer on issue %d" % number)
         return first[-1]["created_at"] if first else None
 
+    def _contents(self, repo, path):
+        return self._call("GET", "repos/%s/contents/%s?ref=main"
+                          % (repo, urllib.parse.quote(path)))[0]
+
     def file_text(self, repo, path):
         """Text of a file on main of repo (needs Contents read on repo)."""
-        answer, _ = self._call("GET", "repos/%s/contents/%s?ref=main"
-                               % (repo, urllib.parse.quote(path)))
-        return _file_text(answer)
+        return _file_text(self._contents(repo, path))
 
-    def last_change(self, number):
-        """Login of the newest change of issue `number` in this repo, None when unknown."""
-        return _last_change(self.graphql, self.repo, number)
+    def file_entry(self, repo, path):
+        """(text, blob sha) of a file on main of repo; the sha is needed to update it."""
+        answer = self._contents(repo, path)
+        return _file_text(answer), answer.get("sha")
+
+    def put_file(self, repo, path, text, message, sha=None):
+        """Create or update a file on main of repo (needs Contents write on repo)."""
+        self._call("PUT", "repos/%s/contents/%s" % (repo, urllib.parse.quote(path)),
+                   _put_payload(text, message, sha))
+
+    def recent_changes(self, number):
+        """[(time, login)] of the recent body edits and label changes of issue `number`."""
+        return _recent_changes(self.graphql, self.repo, number)
 
     def comment(self, number, text):
         self._call("POST", "repos/%s/issues/%d/comments" % (self.repo, number), {"body": text})
@@ -684,9 +700,13 @@ class GhApi(HttpApi):
         comments = self._paged("repos/%s/issues/%d/comments?per_page=100" % (self.repo, number))
         return comments[-1]["created_at"] if comments else None
 
-    def file_text(self, repo, path):
-        return _file_text(self._gh(["repos/%s/contents/%s?ref=main"
-                                    % (repo, urllib.parse.quote(path))]))
+    def _contents(self, repo, path):
+        return self._gh(["repos/%s/contents/%s?ref=main" % (repo, urllib.parse.quote(path))])
+
+    def put_file(self, repo, path, text, message, sha=None):
+        self._gh(["-X", "PUT", "--input", "-",
+                  "repos/%s/contents/%s" % (repo, urllib.parse.quote(path))],
+                 _put_payload(text, message, sha))
 
     def remove_label(self, number, name):
         try:
@@ -774,19 +794,22 @@ def reconcile_issue(api, issue, dry_run, out):
 
 # Edit wake (owner Q50 part 2, decided 2026-12-21 01:27, 01:33 and the audit 8 fix round):
 # a body edit or label change on a go issue wakes the dot through the usual wake comment on
-# dot-wake PR #1. The reference is the newest of three marks: the last wake in
-# state/last-wake.json (written by wake.yml; the reconciler's own wake comment is not recorded
-# there), the newest comment on PR #1, and the start of the newest run in the ledger. No mark
-# at all: no wake, a warning line (never a wake on every run). Several edits within a few
-# minutes give one wake: no wake while PR #1 got a comment in the last 5 minutes; the next run
-# catches up. No wake while the ledger lock is held (a running dot sees the change at its
-# checkpoints), and none when the newest change of the issue was made by the dot's account
-# (its own writes must not wake it again). An unknown actor means no wake.
+# dot-wake PR #1. The reference is the newest of four marks: the last wake in
+# state/last-wake.json (written by wake.yml), the reconciler's own last edit wake in
+# state/edit-wake.json (written here after each posted wake, 13-audit-9 N1; a separate file, so
+# it does not throttle wake.yml), the newest comment on PR #1, and the start of the newest run
+# in the ledger. No mark at all: no wake, a warning line (never a wake on every run). Several
+# edits within a few minutes give one wake: no wake while PR #1 got a comment in the last
+# 5 minutes; the next run catches up. No wake while the ledger lock is held (a running dot sees
+# the change at its checkpoints). A wake needs a body edit or label change after the reference
+# by a known account other than the dot's (13-audit-9 N2: any such change, not only the newest);
+# changes by the dot's account and changes with an unknown actor never wake.
 WAKE_REPO = STOP_REPOS[0]
 WAKE_PR = 1
 WAKE_BODY = "wake"
 WAKE_DEBOUNCE = datetime.timedelta(minutes=5)
 WAKE_STATE_PATH = "state/last-wake.json"  # {"last_wake", "source", "count"}, written by wake.yml
+EDIT_WAKE_PATH = "state/edit-wake.json"  # {"edit_wake", "count"}, written by the reconciler
 DOT_LOGIN = "perpetua-git"
 LEDGER_REPO = "perpetua-labs/state"
 LEDGER_PATH = ".credo/process/state.json"  # "lock": null when free (state README)
@@ -861,6 +884,40 @@ def last_wake_time(wake_api):
     return last
 
 
+def read_edit_wake(wake_api):
+    """The reconciler's own last edit wake, state/edit-wake.json in dot-wake:
+    {"time", "count", "sha"}. time and sha are None while the file does not exist (404);
+    other read errors and a malformed file raise (the run turns red, no wake)."""
+    try:
+        text, sha = wake_api.file_entry(WAKE_REPO, EDIT_WAKE_PATH)
+    except ApiError as exc:
+        if exc.status == 404:
+            return {"time": None, "count": 0, "sha": None}
+        raise
+    data = json.loads(text)
+    when = data.get("edit_wake") if isinstance(data, dict) else None
+    count = data.get("count") if isinstance(data, dict) else None
+    if not isinstance(when, str) or not isinstance(count, int) or isinstance(count, bool):
+        raise ValueError("edit-wake file without edit_wake or count")
+    _utc(when)  # format check
+    return {"time": when, "count": count, "sha": sha}
+
+
+def record_edit_wake(wake_api, mark, now, out):
+    """Write the time of the wake just posted to state/edit-wake.json on main of dot-wake
+    (contents API, workflow token with contents: write). A failed write is a warning only:
+    the wake is out, and this run posts no second one; the next run may wake again."""
+    count = mark["count"] + 1
+    text = json.dumps({"edit_wake": now, "count": count}) + "\n"
+    try:
+        wake_api.put_file(WAKE_REPO, EDIT_WAKE_PATH, text, "edit wake #%d" % count, mark["sha"])
+    except ERRORS as exc:
+        out("wake: warning: edit wake not recorded (%s), the next run may wake again" % exc)
+        return False
+    out("wake: edit wake recorded in %s" % EDIT_WAKE_PATH)
+    return True
+
+
 def wake_step(api, wake_api, issues, dry_run, out, now=None):
     """At most one wake comment on PR #1 per run (STOP was checked before). Returns True
     when a wake is posted (or planned in a dry run). api reads the library and state,
@@ -875,11 +932,12 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
         out("wake: PR #%d had a comment in the last 5 min, next run" % WAKE_PR)
         return False
     ledger = read_ledger(api)
-    marks = [mark for mark in (last_wake_time(wake_api), newest_pr, newest_run_time(ledger))
-             if mark]
+    edit_mark = read_edit_wake(wake_api)
+    marks = [mark for mark in (last_wake_time(wake_api), edit_mark["time"], newest_pr,
+                               newest_run_time(ledger)) if mark]
     if not marks:
-        out("wake: warning: no reference time (last wake, PR #1 comment, ledger run), "
-            "no edit wake")
+        out("wake: warning: no reference time (last wake, edit wake, PR #1 comment, "
+            "ledger run), no edit wake")
         return False
     reference = max(marks, key=_utc)
     # candidates: go issues updated after the reference, newest first. updated_at also moves
@@ -891,26 +949,30 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
     if lock_held(ledger["lock"], _utc(now)):
         out("wake: ledger lock held, no wake")
         return False
-    dot_only = False
-    for _, number in candidates:  # one actor read per candidate, until one is decisive
-        when, changed_by = api.last_change(number)
-        if when is None or _utc(when) <= _utc(reference):  # only a comment, close or title
+    dot_seen = unknown_seen = False
+    for _, number in candidates:  # one GraphQL read per candidate, until one wakes
+        since = [login for when, login in api.recent_changes(number)
+                 if _utc(when) > _utc(reference)]  # comments, close, title: not in the list
+        if not since:
             continue
-        if changed_by is None:  # unknown actor: never wake on a guess
-            out("wake: go issue #%d, actor of the last change unknown, no wake" % number)
-            return False
-        if changed_by.lower() == DOT_LOGIN:
-            out("wake: go issue #%d, last change by the dot's account" % number)
-            dot_only = True
-            continue
-        out("wake: go issue #%d changed by another account since the last wake" % number)
-        if dry_run:
-            out("wake: plan comment on PR #%d (dry-run)" % WAKE_PR)
-        else:
+        if any(login is not None and login.lower() != DOT_LOGIN for login in since):
+            out("wake: go issue #%d changed by another account since the last wake" % number)
+            if dry_run:
+                out("wake: plan comment on PR #%d (dry-run)" % WAKE_PR)
+                return True
             wake_api.comment(WAKE_PR, WAKE_BODY)
             out("wake: comment posted on PR #%d" % WAKE_PR)
-        return True
-    if dot_only:
+            record_edit_wake(wake_api, edit_mark, now, out)
+            return True
+        if None in since:  # unknown actor: never wake on a guess
+            out("wake: go issue #%d, actor of a change unknown, not counted" % number)
+            unknown_seen = True
+        if any(login is not None for login in since):
+            out("wake: go issue #%d, changes by the dot's account only" % number)
+            dot_seen = True
+    if unknown_seen:
+        out("wake: no change by another known account since the last wake, no wake")
+    elif dot_seen:
         out("wake: every change since the last wake was made by the dot's account, no wake")
     else:
         out("wake: no body edit or label change since the last wake, no wake")

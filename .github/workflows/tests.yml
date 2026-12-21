@@ -7,6 +7,10 @@
 # so later steps never see it) and the drift tests must run (no skip). Pull requests
 # and other branches get no secret: there the drift tests are skipped (known gap,
 # local runs with a sibling ../library checkout cover it).
+# The lease tolerance check (LedgerToleranceSyncTests, 13-audit-9 N4) needs a checkout of the
+# private state repository: under the same condition and with the same secret (Contents read
+# on state), state is checked out too and that test must run (PERPETUA_STATE_REQUIRED, no
+# skip). Without the secret it is skipped like the drift tests.
 name: tests
 
 on:
@@ -39,8 +43,18 @@ jobs:
           path: library
           token: ${{ secrets.LIBRARY_TOKEN }}
           persist-credentials: false
+      - name: Checkout state (lease tolerance check, main only)
+        if: env.DRIFT == 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: perpetua-labs/state
+          path: state
+          token: ${{ secrets.LIBRARY_TOKEN }}
+          persist-credentials: false
       - name: Run tests
         working-directory: dot-wake
         run: |
-          if [ "$DRIFT" = "true" ]; then export PERPETUA_LIBRARY_REQUIRED=1; fi
+          if [ "$DRIFT" = "true" ]; then
+            export PERPETUA_LIBRARY_REQUIRED=1 PERPETUA_STATE_REQUIRED=1
+          fi
           python3 -m unittest discover -s tools -v
