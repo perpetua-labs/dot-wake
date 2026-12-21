@@ -2481,30 +2481,48 @@ class FixtureSyncTests(unittest.TestCase):
 
 MARK = "<!-- perpetua-labs-security-backlog -->"
 BACKLOG_TEXT = "Security backlog\n\n" + MARK + "\n\n- [ ] finding x <!-- finding:x-1 -->"
+BACKLOG_NO_MARKER = ("see " + MARK, MARK + " and more", "`" + MARK + "`", "> " + MARK, "    " + MARK, " " + MARK,
+                     "<!-- perpetua-labs-security-backlog-->", "```\n" + MARK + "\n```", "~~~md\n" + MARK + "\n~~~",
+                     "````\n```\n" + MARK + "\n```\n````", "```\n~~~\n" + MARK + "\n```",
+                     "~~~~\n~~~\n" + MARK + "\n~~~~", "```\n``` x\n" + MARK + "\n```",
+                     "````\n```\n" + MARK, "", None)  # the last fence is unclosed: it runs to the end (CommonMark)
+BACKLOG_MARKER_AFTER_FENCE = ("```\ncode\n```\n" + MARK, "````\n```\n````\n" + MARK, "~~~\n```\n~~~~  \n" + MARK,
+                              "``` a`b\n" + MARK)  # a backtick in the info string: no fence (CommonMark)
 
 
 class BacklogExemptTests(unittest.TestCase):
-    """Item 21: an issue whose body holds the marker line is a machine-maintained system backlog. No raw note,
-    no label rule, no violation, no comment."""
+    """Item 21: an issue whose body holds the marker line and whose author is an owner login is a
+    machine-maintained system backlog. No raw note, no label rule, no violation, no comment. The marker
+    in an issue of any other author exempts nothing."""
 
     def plan(self, iss):
         return reconcile.plan_issue(iss, lambda: self.fail("events read"),
                                     lambda: self.fail("comments read"), lambda: self.fail("edits read"))
 
-    def test_marker_line_is_backlog(self):
-        self.assertTrue(reconcile.is_backlog(BACKLOG_TEXT))
-        self.assertTrue(reconcile.is_backlog(MARK))
-        self.assertTrue(reconcile.is_backlog("x\r\n" + MARK + "\r\ny"))  # CRLF read as LF
-        self.assertTrue(reconcile.is_backlog("x\n" + MARK + "  \ny"))  # trailing blanks
+    def test_marker_line_counts(self):
+        self.assertTrue(reconcile.has_backlog_marker(BACKLOG_TEXT))
+        self.assertTrue(reconcile.has_backlog_marker(MARK))
+        self.assertTrue(reconcile.has_backlog_marker("x\r\n" + MARK + "\r\ny"))  # CRLF read as LF
+        self.assertTrue(reconcile.has_backlog_marker("x\n" + MARK + "  \ny"))  # trailing blanks
 
-    def test_marker_not_on_its_own_line_is_no_backlog(self):
-        for text in ("see " + MARK, MARK + " and more", "`" + MARK + "`", "> " + MARK,
-                     "    " + MARK, " " + MARK, "<!-- perpetua-labs-security-backlog-->",
-                     "```\n" + MARK + "\n```", "~~~md\n" + MARK + "\n~~~", "", None):
-            self.assertFalse(reconcile.is_backlog(text), repr(text))
+    def test_marker_not_on_its_own_line_or_fenced_does_not_count(self):
+        # CommonMark fences: a ```` fence is not closed by ```, a ``` fence not by ~~~, a closing fence has no info
+        for text in BACKLOG_NO_MARKER:
+            self.assertFalse(reconcile.has_backlog_marker(text), repr(text))
 
     def test_marker_after_a_closed_fence_counts(self):
-        self.assertTrue(reconcile.is_backlog("```\ncode\n```\n" + MARK))
+        for text in BACKLOG_MARKER_AFTER_FENCE:
+            self.assertTrue(reconcile.has_backlog_marker(text), repr(text))
+
+    def test_is_backlog_needs_an_owner_author(self):
+        self.assertTrue(reconcile.is_backlog(issue(2, [], text=BACKLOG_TEXT)))
+        self.assertTrue(reconcile.is_backlog(issue(2, [], text=BACKLOG_TEXT, author=OWNER.upper())))
+        for author in ("someone-else", reconcile.DOT_LOGIN, None, ""):
+            self.assertFalse(reconcile.is_backlog(issue(2, [], text=BACKLOG_TEXT, author=author)), author)
+        no_user = issue(2, [], text=BACKLOG_TEXT)
+        del no_user["user"]
+        self.assertFalse(reconcile.is_backlog(no_user))
+        self.assertFalse(reconcile.is_backlog(issue(2, [], text="see " + MARK)))
 
     def test_raw_backlog_gets_no_raw_note_and_no_action(self):
         actions, notes = self.plan(issue(2, [], text=BACKLOG_TEXT))
@@ -2527,6 +2545,19 @@ class BacklogExemptTests(unittest.TestCase):
         self.assertIn("raw", notes)
         self.assertIn(("remove", "go"), actions)
 
+    def test_marker_in_an_issue_of_another_author_is_ignored(self):
+        actions, notes = reconcile.plan_issue(issue(6, ["go"], text=BACKLOG_TEXT, author="someone-else"),
+                                              lambda: [])
+        self.assertNotIn("system backlog, skipped", notes)
+        self.assertIn("raw", notes)
+        self.assertIn(("remove", "go"), actions)
+
+    def test_marker_inside_a_longer_fence_is_still_raw(self):
+        text = "````\n```\n" + MARK + "\n```\n````"
+        actions, notes = reconcile.plan_issue(issue(6, ["go"], text=text), lambda: [])
+        self.assertIn("raw", notes)
+        self.assertIn(("remove", "go"), actions)
+
     def test_run_counts_no_violation_and_writes_nothing(self):
         api = FakeApi([issue(2, ["go", "bug", "feature"], text=BACKLOG_TEXT)])
         code, lines, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": api})
@@ -2541,7 +2572,11 @@ class BacklogExemptTests(unittest.TestCase):
         backlog = go_issue(7, "2026-12-21T11:00:00Z")
         backlog["body"] = BACKLOG_TEXT
         plain = go_issue(8, "2026-12-21T10:00:00Z")
-        self.assertEqual([f[3] for f in reconcile.edited_go([(target, backlog), (target, plain)])], [8])
+        foreign = go_issue(9, "2026-12-21T09:00:00Z")
+        foreign["body"] = BACKLOG_TEXT
+        foreign["user"] = {"login": "someone-else"}
+        pairs = [(target, backlog), (target, plain), (target, foreign)]
+        self.assertEqual([f[3] for f in reconcile.edited_go(pairs)], [8, 9])
 
 
 if __name__ == "__main__":
