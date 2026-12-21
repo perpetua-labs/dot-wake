@@ -155,6 +155,24 @@ def is_formatted(sections):
     return all(name in sections for name in REQUIRED_SECTIONS)
 
 
+# A machine-maintained system backlog (for example a daily security review that rewrites its
+# issue body by this marker): the issue is no work item. Only the marker as a line of its own
+# counts (trailing blanks and CR allowed, nothing before it), outside a fenced code block, so
+# quoting the marker in prose or code never exempts an issue.
+BACKLOG_MARKER = "<!-- perpetua-labs-security-backlog -->"
+FENCE = re.compile(r"^ {0,3}(```|~~~)")
+
+
+def is_backlog(body):
+    fenced = False
+    for line in _lf(body).split("\n"):
+        if FENCE.match(line):
+            fenced = not fenced
+        elif not fenced and line.rstrip() == BACKLOG_MARKER:
+            return True
+    return False
+
+
 def created_by_agent(sections):
     """The form field `Created by: agent`. Q19 a names "Created by agent + parent": the
     Parent field records the cause when there is one ("none" allowed), it is no condition
@@ -362,6 +380,9 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], edits_fn=lambda: []):
     prios = [name for name in labels if name in PRIORITIES]
     actions, notes = [], []
 
+    if is_backlog(issue.get("body")):
+        # a system backlog is no work item: no label rule, no comment, no violation
+        return actions, ["system backlog, skipped"]
     if not is_formatted(sections):
         notes.append("raw")
         if status:
@@ -984,9 +1005,10 @@ def _utc(text):
 
 def edited_go(pairs):
     """[(updated_at, key, target, number)] of the open go issues of [(target, issue)], newest
-    first (updated_at changes on a body edit, a label change and a comment)."""
+    first (updated_at changes on a body edit, a label change and a comment). A system backlog
+    (is_backlog) never wakes: its body is rewritten by automation and it is no work item."""
     found = [(i["updated_at"], t.key(i["number"]), t, i["number"]) for t, i in pairs
-             if "pull_request" not in i and i.get("updated_at")
+             if "pull_request" not in i and i.get("updated_at") and not is_backlog(i.get("body"))
              and any(lbl.get("name") == "go" for lbl in i.get("labels", []))]
     return sorted(found, key=lambda f: (f[0], f[1]), reverse=True)
 

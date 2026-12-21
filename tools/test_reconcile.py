@@ -2479,5 +2479,70 @@ class FixtureSyncTests(unittest.TestCase):
                             "(sha256 %s)" % digest(line))
 
 
+MARK = "<!-- perpetua-labs-security-backlog -->"
+BACKLOG_TEXT = "Security backlog\n\n" + MARK + "\n\n- [ ] finding x <!-- finding:x-1 -->"
+
+
+class BacklogExemptTests(unittest.TestCase):
+    """Item 21: an issue whose body holds the marker line is a machine-maintained system backlog. No raw note,
+    no label rule, no violation, no comment."""
+
+    def plan(self, iss):
+        return reconcile.plan_issue(iss, lambda: self.fail("events read"),
+                                    lambda: self.fail("comments read"), lambda: self.fail("edits read"))
+
+    def test_marker_line_is_backlog(self):
+        self.assertTrue(reconcile.is_backlog(BACKLOG_TEXT))
+        self.assertTrue(reconcile.is_backlog(MARK))
+        self.assertTrue(reconcile.is_backlog("x\r\n" + MARK + "\r\ny"))  # CRLF read as LF
+        self.assertTrue(reconcile.is_backlog("x\n" + MARK + "  \ny"))  # trailing blanks
+
+    def test_marker_not_on_its_own_line_is_no_backlog(self):
+        for text in ("see " + MARK, MARK + " and more", "`" + MARK + "`", "> " + MARK,
+                     "    " + MARK, " " + MARK, "<!-- perpetua-labs-security-backlog-->",
+                     "```\n" + MARK + "\n```", "~~~md\n" + MARK + "\n~~~", "", None):
+            self.assertFalse(reconcile.is_backlog(text), repr(text))
+
+    def test_marker_after_a_closed_fence_counts(self):
+        self.assertTrue(reconcile.is_backlog("```\ncode\n```\n" + MARK))
+
+    def test_raw_backlog_gets_no_raw_note_and_no_action(self):
+        actions, notes = self.plan(issue(2, [], text=BACKLOG_TEXT))
+        self.assertEqual(actions, [])
+        self.assertEqual(notes, ["system backlog, skipped"])
+
+    def test_backlog_with_labels_keeps_them(self):
+        actions, notes = self.plan(issue(2, ["go", "bug", "critical", "high"], text=BACKLOG_TEXT))
+        self.assertEqual(actions, [])
+        self.assertFalse(any(n.startswith("VIOLATION") or n == "raw" for n in notes))
+
+    def test_formatted_issue_with_marker_is_backlog_too(self):
+        text = body(type_="bug", **{"Owner gate": ""}) + "\n\n" + MARK
+        actions, notes = self.plan(issue(5, ["go", "feature", "bug"], text=text))
+        self.assertEqual(actions, [])
+        self.assertEqual(notes, ["system backlog, skipped"])
+
+    def test_quoted_marker_is_still_raw(self):
+        actions, notes = reconcile.plan_issue(issue(6, ["go"], text="look at " + MARK), lambda: [])
+        self.assertIn("raw", notes)
+        self.assertIn(("remove", "go"), actions)
+
+    def test_run_counts_no_violation_and_writes_nothing(self):
+        api = FakeApi([issue(2, ["go", "bug", "feature"], text=BACKLOG_TEXT)])
+        code, lines, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": api})
+        self.assertEqual(code, 0)
+        self.assertIn("repo-a#2 system backlog, skipped", lines)
+        self.assertNotIn("repo-a#2 raw", lines)
+        self.assertEqual([c for c in api.calls if c[0] in ("add", "remove", "comment")], [])
+        self.assertIn("violations=0", lines[-1])
+
+    def test_backlog_with_go_never_wakes(self):
+        target = reconcile.Target(FakeApi([]), "repo-a")
+        backlog = go_issue(7, "2026-12-21T11:00:00Z")
+        backlog["body"] = BACKLOG_TEXT
+        plain = go_issue(8, "2026-12-21T10:00:00Z")
+        self.assertEqual([f[3] for f in reconcile.edited_go([(target, backlog), (target, plain)])], [8])
+
+
 if __name__ == "__main__":
     unittest.main()
