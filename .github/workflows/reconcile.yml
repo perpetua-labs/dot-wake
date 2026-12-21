@@ -11,6 +11,12 @@
 # if state cannot be read it logs "cannot verify STOP", does nothing and ends red
 # (the secret is set but lacks a permission: a setup fault, never a silent green).
 #
+# Edit wake: after the labels, an open go issue changed after the newest comment on PR #1
+# gets one wake comment there (at most one per run, none while PR #1 had a comment in the
+# last 5 minutes, none under STOP, none while the ledger lock in state is held, none when
+# the changes since the last wake were all made by the dot's account, none when the actor
+# of a change is unknown), written with the workflow token.
+#
 # Trigger: the dot dispatches this workflow at the start of every run (library
 # docs/work-system.md); the schedule is only a fallback (GitHub may delay or skip it).
 name: reconcile
@@ -25,8 +31,12 @@ on:
         type: boolean
         default: false
 
+# issues/pull-requests write: the edit wake posts the comment `wake` on PR #1 of this
+# repository (tools/reconcile.py, wake_step; owner Q50 part 2).
 permissions:
   contents: read
+  issues: write
+  pull-requests: write
 
 concurrency:
   group: reconcile
@@ -44,7 +54,8 @@ jobs:
           REPO: ${{ github.repository }}
           LIBRARY_TOKEN: ${{ secrets.LIBRARY_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
-          # STOP check (dot-wake and state) runs in reconcile.py before any write.
+          # STOP check (dot-wake and state) runs in reconcile.py before any write;
+          # the same token posts the edit wake on PR #1.
           DOT_WAKE_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail

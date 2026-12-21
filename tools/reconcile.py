@@ -7,6 +7,11 @@ on open issues and fixes what it can. Standard library only.
 The logs of this repository are public: output contains issue numbers, label
 names and counts only, never titles, bodies or comments.
 
+After the labels it wakes the dot at most once (comment `wake` on dot-wake PR #1) when an
+open `go` issue changed after the newest comment on PR #1, the ledger lock in
+perpetua-labs/state is free, and a change of such an issue was made by another account
+than the dot's (owner Q50 part 2; wake_step). Unknown actor: no wake.
+
 Before any write it checks STOP on main of perpetua-labs/dot-wake and
 perpetua-labs/state; when either has STOP or cannot be read, it does nothing
 (cannot be read: exit code 1, a token permission is missing).
@@ -19,6 +24,8 @@ Usage:
 """
 
 import argparse
+import base64
+import datetime
 import http.client
 import json
 import os
@@ -483,6 +490,62 @@ def _edit_nodes(graphql, repo, number):
     raise ApiError("too many body edit pages on issue %d" % number)
 
 
+# Newest change of one issue (owner Q50 part 2): the newest body edit or the newest of the
+# listed timeline events, one GraphQL call. Other event types have no actor here and count
+# as unknown only if they are the newest listed item, which then means no wake.
+LAST_CHANGE_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) {"
+    " repository(owner: $owner, name: $name) { issue(number: $number) {"
+    " userContentEdits(last: 1) { nodes { editedAt editor { login } } }"
+    " timelineItems(last: 1, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, ISSUE_COMMENT,"
+    " CLOSED_EVENT, REOPENED_EVENT, RENAMED_TITLE_EVENT]) { nodes { __typename"
+    " ... on LabeledEvent { createdAt actor { login } }"
+    " ... on UnlabeledEvent { createdAt actor { login } }"
+    " ... on IssueComment { createdAt author { login } }"
+    " ... on ClosedEvent { createdAt actor { login } }"
+    " ... on ReopenedEvent { createdAt actor { login } }"
+    " ... on RenamedTitleEvent { createdAt actor { login } } } } } } }"
+)
+
+
+def _last_change(graphql, repo, number):
+    """Login of the account that made the newest change of an issue, or None when it is
+    unknown (no change found, no actor, or two accounts at the same newest time)."""
+    owner, _, name = repo.partition("/")
+    data = graphql({"query": LAST_CHANGE_QUERY, "variables": {
+        "owner": owner, "name": name, "number": number}})
+    if not isinstance(data, dict) or data.get("errors"):
+        raise ApiError("GraphQL read of the last change failed on issue %d" % number)
+    issue = ((data.get("data") or {}).get("repository") or {}).get("issue")
+    if not isinstance(issue, dict):
+        raise ApiError("GraphQL answer without issue %d" % number)
+    entries = []
+    for node in (issue.get("userContentEdits") or {}).get("nodes") or []:
+        entries.append((node.get("editedAt"), (node.get("editor") or {}).get("login")))
+    for node in (issue.get("timelineItems") or {}).get("nodes") or []:
+        actor = node.get("actor") or node.get("author") or {}
+        entries.append((node.get("createdAt"), actor.get("login")))
+    entries = [(when, login) for when, login in entries if when]
+    if not entries:
+        return None
+    newest = max(when for when, _ in entries)
+    logins = {login for when, login in entries if when == newest}
+    if len(logins) != 1 or None in logins:
+        return None
+    return logins.pop()
+
+
+def _file_text(answer):
+    """Text of a file from the GitHub contents answer (base64). Errors carry no content."""
+    if (not isinstance(answer, dict) or answer.get("encoding") != "base64"
+            or not isinstance(answer.get("content"), str)):
+        raise ApiError("unexpected contents answer for a file")
+    try:
+        return base64.b64decode(answer["content"]).decode("utf-8")
+    except ValueError:  # binascii.Error and UnicodeDecodeError are ValueError
+        raise ApiError("file content is not base64 UTF-8 text") from None
+
+
 class ApiError(Exception):
     def __init__(self, message, status=None):
         super().__init__(message)
@@ -557,6 +620,29 @@ class HttpApi:
             if exc.status != 404:  # 404: label already gone, the goal is reached
                 raise
 
+    def newest_comment_time(self, number):
+        """created_at of the newest comment of issue or PR `number`, None without comments.
+        Two reads at most: the Link header of a one-per-page list names the last page, and
+        that page holds the newest comment (comments are listed oldest first)."""
+        first, link = self._call("GET", "repos/%s/issues/%d/comments?per_page=1"
+                                 % (self.repo, number))
+        last = re.search(r'<([^>]+)>;\s*rel="last"', link or "")
+        if last:
+            first, _ = self._call("GET", last.group(1))
+        if not isinstance(first, list):
+            raise ApiError("unexpected comments answer on issue %d" % number)
+        return first[-1]["created_at"] if first else None
+
+    def file_text(self, repo, path):
+        """Text of a file on main of repo (needs Contents read on repo)."""
+        answer, _ = self._call("GET", "repos/%s/contents/%s?ref=main"
+                               % (repo, urllib.parse.quote(path)))
+        return _file_text(answer)
+
+    def last_change(self, number):
+        """Login of the newest change of issue `number` in this repo, None when unknown."""
+        return _last_change(self.graphql, self.repo, number)
+
     def comment(self, number, text):
         self._call("POST", "repos/%s/issues/%d/comments" % (self.repo, number), {"body": text})
 
@@ -598,6 +684,14 @@ class GhApi(HttpApi):
         if not isinstance(page, list):
             raise ApiError("unexpected contents answer for " + repo)
         return [entry.get("name") for entry in page]
+
+    def newest_comment_time(self, number):
+        comments = self._paged("repos/%s/issues/%d/comments?per_page=100" % (self.repo, number))
+        return comments[-1]["created_at"] if comments else None
+
+    def file_text(self, repo, path):
+        return _file_text(self._gh(["repos/%s/contents/%s?ref=main"
+                                    % (repo, urllib.parse.quote(path))]))
 
     def remove_label(self, number, name):
         try:
@@ -683,8 +777,92 @@ def reconcile_issue(api, issue, dry_run, out):
     return 1, violations
 
 
-def run(api, dry_run=False, out=print):
-    """Reconcile all open issues. Returns (violations, errors).
+# Edit wake (owner Q50 part 2, decided 2026-12-21 01:27 and 01:33): an edit or label change
+# on a go issue wakes the dot through the usual wake comment on dot-wake PR #1. The reference
+# is the newest comment on PR #1 (any wake: this step, wake.yml, the credo bridge), so the
+# reconciler keeps no state and a skipped schedule run loses nothing. Several edits within
+# a few minutes give one wake: no wake while PR #1 got a comment in the last 5 minutes; the
+# next run (schedule every 10 minutes, or the dot's dispatch) catches up.
+# No wake while the ledger lock is held (a running dot sees the change at its checkpoints),
+# and none when the newest change of the issue was made by the dot's account (its own
+# writes must not wake it again). An unknown actor means no wake.
+WAKE_REPO = STOP_REPOS[0]
+WAKE_PR = 1
+WAKE_BODY = "wake"
+WAKE_DEBOUNCE = datetime.timedelta(minutes=5)
+DOT_LOGIN = "perpetua-git"
+LEDGER_REPO = "perpetua-labs/state"
+LEDGER_PATH = ".credo/process/state.json"  # "lock": null when free (state README)
+ISO = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _utc(text):
+    return datetime.datetime.strptime(text, ISO).replace(tzinfo=datetime.timezone.utc)
+
+
+def edited_go(issues):
+    """[(updated_at, number)] of the open go issues, newest first (updated_at changes on
+    a body edit, a label change and a comment)."""
+    found = [(i["updated_at"], i["number"]) for i in issues
+             if "pull_request" not in i and i.get("updated_at")
+             and any(lbl.get("name") == "go" for lbl in i.get("labels", []))]
+    return sorted(found, reverse=True)
+
+
+def ledger_lock(api):
+    """The lock of the run ledger in perpetua-labs/state: None when free. Read with the
+    library token (Contents read on state, the same right as the STOP check)."""
+    data = json.loads(api.file_text(LEDGER_REPO, LEDGER_PATH))
+    if not isinstance(data, dict) or "lock" not in data:
+        raise ValueError("ledger without lock field")
+    return data["lock"]
+
+
+def wake_step(api, wake_api, issues, dry_run, out, now=None):
+    """At most one wake comment on PR #1 per run (STOP was checked before). Returns True
+    when a wake is posted (or planned in a dry run). api reads the library and state,
+    wake_api reads and writes dot-wake."""
+    now = now or datetime.datetime.now(datetime.timezone.utc).strftime(ISO)
+    go_edits = edited_go(issues)
+    if not go_edits:
+        out("wake: no open go issue")
+        return False
+    newest = wake_api.newest_comment_time(WAKE_PR)  # None: no comment on PR #1 yet
+    # candidates: every go issue changed after the newest comment, newest change first
+    candidates = [(when, number) for when, number in go_edits
+                  if newest is None or when > newest]
+    if not candidates:
+        out("wake: no go issue changed since the last wake")
+        return False
+    if newest is not None and _utc(newest) > _utc(now) - WAKE_DEBOUNCE:
+        out("wake: go issue changed, PR #%d had a comment in the last 5 min, next run"
+            % WAKE_PR)
+        return False
+    if ledger_lock(api) is not None:
+        out("wake: ledger lock held, no wake")
+        return False
+    for _, number in candidates:  # one actor read per candidate, until one is decisive
+        changed_by = api.last_change(number)
+        if changed_by is None:  # unknown actor: never wake on a guess
+            out("wake: go issue #%d, actor of the last change unknown, no wake" % number)
+            return False
+        if changed_by.lower() == DOT_LOGIN:
+            out("wake: go issue #%d, last change by the dot's account" % number)
+            continue
+        out("wake: go issue #%d changed by another account since the last wake" % number)
+        if dry_run:
+            out("wake: plan comment on PR #%d (dry-run)" % WAKE_PR)
+        else:
+            wake_api.comment(WAKE_PR, WAKE_BODY)
+            out("wake: comment posted on PR #%d" % WAKE_PR)
+        return True
+    out("wake: every change since the last wake was made by the dot's account, no wake")
+    return False
+
+
+def run(api, dry_run=False, out=print, wake_api=None, now=None):
+    """Reconcile all open issues, then the edit wake (when wake_api is given).
+    Returns (violations, errors).
 
     An error on one issue is logged and counted; the other issues still run.
     """
@@ -699,6 +877,12 @@ def run(api, dry_run=False, out=print):
             continue
         changed += c
         violations += v
+    if wake_api is not None:
+        try:
+            wake_step(api, wake_api, issues, dry_run, out, now)
+        except ERRORS as exc:
+            errors += 1
+            out("wake: error: %s" % exc)
     out("summary: open=%d changed=%d violations=%d errors=%d%s" % (
         len(issues), changed, violations, errors, " (dry-run)" if dry_run else ""))
     return violations, errors
@@ -713,9 +897,11 @@ def main(argv=None, out=print, make_api=None):
     if make_api is not None:  # tests
         api, stop_api = make_api(args.repo)
         sources = [(repo, stop_api) for repo in STOP_REPOS]
+        wake_api = stop_api
     elif args.gh:
         api = GhApi(args.repo)
         sources = [(repo, api) for repo in STOP_REPOS]
+        wake_api = GhApi(WAKE_REPO)
     else:
         token = os.environ.get("LIBRARY_TOKEN", "")
         if not token:
@@ -726,12 +912,13 @@ def main(argv=None, out=print, make_api=None):
         # (needs Contents read on state; without it: cannot verify, do nothing).
         own = HttpApi(STOP_REPOS[0], os.environ.get("DOT_WAKE_TOKEN") or token)
         sources = [(STOP_REPOS[0], own), (STOP_REPOS[1], api)]
+        wake_api = own  # the wake comment on PR #1 needs the workflow token (write)
     state = stop_check(sources, out)
     if state != "ok":
         # STOP is wanted (green); cannot verify with a set token is a setup fault (red)
         return 1 if state == "unverified" else 0
     try:
-        _, errors = run(api, dry_run=args.dry_run, out=out)
+        _, errors = run(api, dry_run=args.dry_run, out=out, wake_api=wake_api)
     except ERRORS as exc:
         out("error: %s" % exc)
         return 1

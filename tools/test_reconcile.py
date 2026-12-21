@@ -1,6 +1,8 @@
 """Tests for reconcile.py with a fake GitHub API. Run: python3 -m unittest discover -s tools -v"""
 
+import base64
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -45,14 +47,33 @@ def issue(number, labels=(), text=None, pr=False, author=OWNER, title=None):
     return item
 
 
+HUMAN = "human-login"
+
+
 class FakeApi:
-    def __init__(self, issues=(), events=None, roots=None, fail_remove=(), edits=None):
+    def __init__(self, issues=(), events=None, roots=None, fail_remove=(), edits=None,
+                 ledger=None, last=None):
         self.issues = list(issues)
         self.ev = events or {}
         self.roots = roots or {}  # repo -> list of names, or an exception to raise
         self.fail_remove = set(fail_remove)
         self.ed = edits or {}  # number -> body edits (editedAt, diff)
+        self.ledger = {"lock": None} if ledger is None else ledger  # state.json content
+        self.last = last or {}  # number -> login of the newest change (None, or an exception)
         self.calls = []
+
+    def file_text(self, repo, path):
+        self.calls.append(("file", repo, path))
+        if isinstance(self.ledger, Exception):
+            raise self.ledger
+        return json.dumps(self.ledger)
+
+    def last_change(self, number):
+        self.calls.append(("last", number))
+        value = self.last.get(number, HUMAN)
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     def open_issues(self):
         return self.issues
@@ -1167,6 +1188,396 @@ class CommentTests(unittest.TestCase):
         texts = [text for kind, text in actions if kind == "comment"]
         self.assertEqual(len(texts), 1)
         self.assertIn(reconcile.RECONCILER_MARKER, texts[0])
+
+
+class WakeApi:
+    """Fake dot-wake API for the edit wake: PR #1 comments and posted comments."""
+
+    def __init__(self, comments=(), fail=False):
+        self.pr = list(comments)
+        self.fail = fail
+        self.calls = []
+
+    def root_names(self, repo):
+        return ["README.md"]
+
+    def newest_comment_time(self, number):
+        self.calls.append(("newest", number))
+        if self.fail:
+            raise reconcile.ApiError("HTTP 403 on GET x", 403)
+        times = [c["created_at"] for c in self.pr]
+        return max(times) if times else None
+
+    def comment(self, number, text):
+        self.calls.append(("comment", number, text))
+
+
+def go_issue(number, updated, labels=("go", "feature")):
+    item = issue(number, labels)
+    item["updated_at"] = updated
+    return item
+
+
+NOW = "2026-12-21T12:00:00Z"
+
+
+class EditWakeTests(unittest.TestCase):
+    """Owner Q50 part 2: edit or label change on a go issue -> one wake on PR #1."""
+
+    def run_wake(self, issues, pr_comments=(), dry_run=False, fail=False, ledger=None,
+                 last=None):
+        self.api = FakeApi(issues, ledger=ledger, last=last)
+        wake = WakeApi(pr_comments, fail)
+        lines = []
+        violations, errors = reconcile.run(self.api, dry_run=dry_run, out=lines.append,
+                                           wake_api=wake, now=NOW)
+        posted = [c for c in wake.calls if c[0] == "comment"]
+        return posted, lines, errors, wake
+
+    def test_go_issue_edited_after_last_wake_posts_one_wake(self):
+        posted, lines, errors, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:58:00Z"), go_issue(7, "2026-12-21T11:59:00Z")],
+            [comment("bot", "2026-12-21T11:30:00Z")])
+        self.assertEqual(posted, [("comment", 1, "wake")])
+        self.assertEqual(errors, 0)
+        self.assertIn("wake: go issue #7 changed by another account since the last wake", lines)
+        self.assertTrue(lines[-1].startswith("summary: "))
+
+    def test_human_change_reads_lock_and_newest_go_issue_only(self):
+        posted, _, _, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:58:00Z"), go_issue(7, "2026-12-21T11:59:00Z")],
+            [comment("bot", "2026-12-21T11:30:00Z")])
+        self.assertEqual(posted, [("comment", 1, "wake")])
+        self.assertIn(("file", reconcile.LEDGER_REPO, reconcile.LEDGER_PATH), self.api.calls)
+        self.assertEqual([c for c in self.api.calls if c[0] == "last"], [("last", 7)])
+
+    def test_ledger_lock_held_posts_nothing(self):
+        held = {"lock": {"holder": "wake-20261221T1100Z-a1", "fence": 3,
+                         "lease_until": "2026-12-21T11:59:00Z"}}
+        posted, lines, errors, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:00Z")], ledger=held)
+        self.assertEqual((posted, errors), ([], 0))
+        self.assertIn("wake: ledger lock held, no wake", lines)
+        self.assertNotIn(("last", 5), self.api.calls)
+
+    def test_free_ledger_lock_null_allows_the_wake(self):
+        posted, _, _, _ = self.run_wake([go_issue(5, "2026-12-21T11:59:00Z")],
+                                        ledger={"lock": None})
+        self.assertEqual(posted, [("comment", 1, "wake")])
+
+    def test_dot_made_change_posts_nothing(self):
+        posted, lines, errors, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:00Z")], last={5: reconcile.DOT_LOGIN})
+        self.assertEqual((posted, errors), ([], 0))
+        self.assertIn("wake: go issue #5, last change by the dot's account", lines)
+        self.assertIn("wake: every change since the last wake was made by the dot's account, "
+                      "no wake", lines)
+
+    def test_dot_account_match_ignores_case(self):
+        posted, _, _, _ = self.run_wake([go_issue(5, "2026-12-21T11:59:00Z")],
+                                        last={5: "Perpetua-GIT"})
+        self.assertEqual(posted, [])
+
+    def test_unknown_actor_posts_nothing(self):
+        posted, lines, errors, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:00Z")], last={5: None})
+        self.assertEqual((posted, errors), ([], 0))
+        self.assertIn("wake: go issue #5, actor of the last change unknown, no wake", lines)
+
+    def test_ledger_without_lock_field_is_red_and_posts_nothing(self):
+        posted, lines, errors, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:00Z")], ledger={"schema_version": 1})
+        self.assertEqual((posted, errors), ([], 1))
+        self.assertTrue(any(line == "wake: error: ledger without lock field" for line in lines))
+
+    def test_ledger_read_error_is_red_and_posts_nothing(self):
+        posted, _, errors, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:00Z")],
+            ledger=reconcile.ApiError("HTTP 404 on GET contents", 404))
+        self.assertEqual((posted, errors), ([], 1))
+        self.assertNotIn(("last", 5), self.api.calls)
+
+    def test_actor_read_error_is_red_and_posts_nothing(self):
+        posted, lines, errors, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:00Z")],
+            last={5: reconcile.ApiError("GraphQL read of the last change failed", None)})
+        self.assertEqual((posted, errors), ([], 1))
+        self.assertTrue(any(line.startswith("wake: error: GraphQL") for line in lines))
+
+    def test_debounced_run_reads_neither_lock_nor_actor(self):
+        posted, _, _, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:30Z")], [comment("bot", "2026-12-21T11:58:00Z")])
+        self.assertEqual(posted, [])
+        self.assertFalse([c for c in self.api.calls if c[0] in ("file", "last")])
+
+    def test_no_change_since_last_wake_posts_nothing(self):
+        posted, lines, _, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:00:00Z")], [comment("bot", "2026-12-21T11:10:00Z")])
+        self.assertEqual(posted, [])
+        self.assertIn("wake: no go issue changed since the last wake", lines)
+
+    def test_comment_in_last_5_minutes_debounces(self):
+        # edit after the last comment, but that comment is only 2 minutes old: next run
+        posted, lines, _, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:30Z")], [comment("bot", "2026-12-21T11:58:00Z")])
+        self.assertEqual(posted, [])
+        self.assertTrue(any("in the last 5 min" in line for line in lines))
+
+    def test_old_edit_without_any_comment_on_pr_wakes(self):
+        posted, _, _, wake = self.run_wake([go_issue(5, "2026-12-20T08:00:00Z")])
+        self.assertEqual(posted, [("comment", 1, "wake")])
+        self.assertEqual(wake.calls[0], ("newest", 1))
+
+    def test_go_change_older_than_a_dot_change_is_still_seen(self):
+        # PR #1 last woken at 11:00; go issue 5 edited by a human at 11:30, then the dot
+        # changed issue 7 at 11:40. The newest change is the dot's, but 5 still needs a wake.
+        posted, lines, _, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:30:00Z"), go_issue(7, "2026-12-21T11:40:00Z")],
+            [comment("bot", "2026-12-21T11:00:00Z")], last={7: reconcile.DOT_LOGIN, 5: HUMAN})
+        self.assertEqual(posted, [("comment", 1, "wake")])
+        self.assertEqual([c for c in self.api.calls if c[0] == "last"],
+                         [("last", 7), ("last", 5)])
+        self.assertIn("wake: go issue #5 changed by another account since the last wake", lines)
+
+    def test_only_dot_changes_since_the_last_wake_post_nothing(self):
+        posted, lines, errors, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:30:00Z"), go_issue(7, "2026-12-21T11:40:00Z")],
+            [comment("bot", "2026-12-21T11:00:00Z")],
+            last={7: reconcile.DOT_LOGIN, 5: reconcile.DOT_LOGIN})
+        self.assertEqual((posted, errors), ([], 0))
+        self.assertIn("wake: every change since the last wake was made by the dot's account, "
+                      "no wake", lines)
+
+    def test_unknown_actor_on_an_older_candidate_posts_nothing(self):
+        posted, lines, _, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:30:00Z"), go_issue(7, "2026-12-21T11:40:00Z")],
+            [comment("bot", "2026-12-21T11:00:00Z")], last={7: reconcile.DOT_LOGIN, 5: None})
+        self.assertEqual(posted, [])
+        self.assertIn("wake: go issue #5, actor of the last change unknown, no wake", lines)
+
+    def test_only_go_issues_count(self):
+        posted, lines, _, wake = self.run_wake(
+            [go_issue(5, "2026-12-21T11:59:00Z", labels=("clarify", "feature")),
+             go_issue(6, "2026-12-21T11:59:00Z", labels=("blocked", "feature"))])
+        self.assertEqual((posted, wake.calls), ([], []))
+        self.assertIn("wake: no open go issue", lines)
+
+    def test_pull_requests_and_missing_updated_at_ignored(self):
+        pr = go_issue(5, "2026-12-21T11:59:00Z")
+        pr["pull_request"] = {}
+        posted, _, _, wake = self.run_wake([pr, issue(6, ["go", "feature"])])
+        self.assertEqual((posted, wake.calls), ([], []))
+
+    def test_dry_run_posts_nothing(self):
+        posted, lines, _, _ = self.run_wake([go_issue(5, "2026-12-21T11:59:00Z")], dry_run=True)
+        self.assertEqual(posted, [])
+        self.assertIn("wake: plan comment on PR #1 (dry-run)", lines)
+
+    def test_read_error_counts_and_run_turns_red(self):
+        posted, lines, errors, _ = self.run_wake([go_issue(5, "2026-12-21T11:59:00Z")],
+                                                 fail=True)
+        self.assertEqual((posted, errors), ([], 1))
+        self.assertTrue(any(line.startswith("wake: error: HTTP 403") for line in lines))
+
+    def test_logs_name_numbers_only(self):
+        _, lines, _, _ = self.run_wake([go_issue(5, "2026-12-21T11:59:00Z")])
+        log = "\n".join(lines)
+        self.assertNotIn("TITLE", log)
+        self.assertNotIn("secret", log)
+
+    def test_stop_means_no_wake(self):
+        api = FakeApi([go_issue(5, "2026-12-21T11:59:00Z")],
+                      roots={"perpetua-labs/state": ["STOP"]})
+        code = reconcile.main([], out=lambda s: None, make_api=lambda repo: (api, api))
+        self.assertEqual((code, api.calls), (0, []))
+
+    def test_main_posts_wake_through_stop_api(self):
+        class Both(FakeApi):
+            newest_comment_time = WakeApi.newest_comment_time
+            pr, fail = [], False
+        api = Both([go_issue(5, "2026-12-21T11:59:00Z")])
+        code = reconcile.main([], out=lambda s: None, make_api=lambda repo: (api, api))
+        self.assertEqual(code, 0)
+        self.assertIn(("comment", 1, "wake"), api.calls)
+
+    def test_http_newest_comment_time_without_comments(self):
+        api = reconcile.HttpApi("perpetua-labs/dot-wake", "t")
+        seen = []
+
+        def fake_call(method, path, payload=None):
+            seen.append(path)
+            return [], ""
+        api._call = fake_call
+        self.assertIsNone(api.newest_comment_time(1))
+        self.assertEqual(seen, ["repos/perpetua-labs/dot-wake/issues/1/comments?per_page=1"])
+
+    def test_http_newest_comment_time_reads_the_last_page_only(self):
+        api = reconcile.HttpApi("perpetua-labs/dot-wake", "t")
+        last_url = ("https://api.github.com/repositories/1/issues/1/comments"
+                    "?per_page=1&page=3")
+        link = ('<https://api.github.com/repositories/1/issues/1/comments?per_page=1&page=2>;'
+                ' rel="next", <%s>; rel="last"' % last_url)
+        seen = []
+
+        def fake_call(method, path, payload=None):
+            seen.append(path)
+            if path == last_url:
+                return [{"created_at": "2026-12-21T11:40:00Z"}], ""
+            return [{"created_at": "2026-12-20T08:00:00Z"}], link
+        api._call = fake_call
+        self.assertEqual(api.newest_comment_time(1), "2026-12-21T11:40:00Z")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[1], last_url)
+
+    def test_http_newest_comment_time_single_comment_needs_no_second_read(self):
+        api = reconcile.HttpApi("perpetua-labs/dot-wake", "t")
+        seen = []
+
+        def fake_call(method, path, payload=None):
+            seen.append(path)
+            return [{"created_at": "2026-12-21T11:40:00Z"}], ""
+        api._call = fake_call
+        self.assertEqual(api.newest_comment_time(1), "2026-12-21T11:40:00Z")
+        self.assertEqual(len(seen), 1)
+
+    def test_http_newest_comment_time_rejects_non_list_answer(self):
+        api = reconcile.HttpApi("perpetua-labs/dot-wake", "t")
+        api._call = lambda method, path, payload=None: (None, "")
+        with self.assertRaises(reconcile.ApiError):
+            api.newest_comment_time(1)
+
+    def test_gh_newest_comment_time_takes_the_last_comment(self):
+        gh = reconcile.GhApi("perpetua-labs/dot-wake")
+        gh._paged = lambda path: [{"created_at": "2026-12-20T08:00:00Z"},
+                                  {"created_at": "2026-12-21T11:40:00Z"}]
+        self.assertEqual(gh.newest_comment_time(1), "2026-12-21T11:40:00Z")
+        gh._paged = lambda path: []
+        self.assertIsNone(gh.newest_comment_time(1))
+
+
+def last_change_answer(edits=(), timeline=(), issue_value=True):
+    """GraphQL answer shaped like LAST_CHANGE_QUERY; edits and timeline are nodes."""
+    if not issue_value:
+        return {"data": {"repository": {"issue": None}}}
+    return {"data": {"repository": {"issue": {
+        "userContentEdits": {"nodes": list(edits)},
+        "timelineItems": {"nodes": list(timeline)}}}}}
+
+
+def label_event(at, login):
+    return {"__typename": "LabeledEvent", "createdAt": at, "actor": {"login": login}}
+
+
+class LastChangeAndLedgerTests(unittest.TestCase):
+    def api_with(self, answer):
+        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        self.payloads = []
+
+        def graphql(payload):
+            self.payloads.append(payload)
+            return answer
+        api.graphql = graphql
+        return api
+
+    def test_newest_timeline_event_names_the_actor(self):
+        api = self.api_with(last_change_answer(timeline=[label_event("2026-12-21T11:00:00Z",
+                                                                    reconcile.DOT_LOGIN)]))
+        self.assertEqual(api.last_change(5), reconcile.DOT_LOGIN)
+
+    def test_newer_body_edit_wins_over_older_event(self):
+        api = self.api_with(last_change_answer(
+            edits=[{"editedAt": "2026-12-21T11:30:00Z", "editor": {"login": HUMAN}}],
+            timeline=[label_event("2026-12-21T11:00:00Z", reconcile.DOT_LOGIN)]))
+        self.assertEqual(api.last_change(5), HUMAN)
+
+    def test_comment_author_is_the_actor(self):
+        api = self.api_with(last_change_answer(timeline=[
+            {"__typename": "IssueComment", "createdAt": "2026-12-21T11:00:00Z",
+             "author": {"login": HUMAN}}]))
+        self.assertEqual(api.last_change(5), HUMAN)
+
+    def test_query_sends_owner_name_and_number(self):
+        api = self.api_with(last_change_answer(timeline=[label_event("2026-12-21T11:00:00Z",
+                                                                    HUMAN)]))
+        api.last_change(5)
+        self.assertEqual(self.payloads[0]["variables"],
+                         {"owner": "perpetua-labs", "name": "library", "number": 5})
+
+    def test_no_change_is_unknown(self):
+        self.assertIsNone(self.api_with(last_change_answer()).last_change(5))
+
+    def test_actorless_newest_item_is_unknown(self):
+        api = self.api_with(last_change_answer(timeline=[
+            {"__typename": "IssueComment", "createdAt": "2026-12-21T11:00:00Z",
+             "author": None}]))
+        self.assertIsNone(api.last_change(5))
+
+    def test_ghost_editor_is_unknown(self):
+        api = self.api_with(last_change_answer(
+            edits=[{"editedAt": "2026-12-21T11:00:00Z", "editor": None}]))
+        self.assertIsNone(api.last_change(5))
+
+    def test_two_accounts_at_the_same_newest_time_are_unknown(self):
+        api = self.api_with(last_change_answer(
+            edits=[{"editedAt": "2026-12-21T11:00:00Z", "editor": {"login": HUMAN}}],
+            timeline=[label_event("2026-12-21T11:00:00Z", reconcile.DOT_LOGIN)]))
+        self.assertIsNone(api.last_change(5))
+
+    def test_graphql_error_raises_without_content(self):
+        api = self.api_with({"errors": [{"message": "secret detail"}]})
+        with self.assertRaises(reconcile.ApiError) as ctx:
+            api.last_change(5)
+        self.assertNotIn("secret", str(ctx.exception))
+
+    def test_missing_issue_raises(self):
+        with self.assertRaises(reconcile.ApiError):
+            self.api_with(last_change_answer(issue_value=False)).last_change(5)
+
+    def test_file_text_decodes_base64_and_names_the_path(self):
+        api = reconcile.HttpApi("perpetua-labs/state", "t")
+        seen = []
+
+        def fake_call(method, path, payload=None):
+            seen.append((method, path))
+            return {"encoding": "base64",
+                    "content": base64.b64encode(b'{"lock": null}\n').decode()}, ""
+        api._call = fake_call
+        self.assertEqual(api.file_text("perpetua-labs/state", reconcile.LEDGER_PATH),
+                         '{"lock": null}\n')
+        self.assertEqual(seen, [("GET", "repos/perpetua-labs/state/contents/"
+                                 ".credo/process/state.json?ref=main")])
+
+    def test_file_text_rejects_non_file_and_non_utf8_answers(self):
+        bad_answers = [{"encoding": "none", "content": ""}, ["list"],
+                       {"encoding": "base64", "content": base64.b64encode(b"\xff\xfe").decode()}]
+        for answer in bad_answers:
+            with self.assertRaises(reconcile.ApiError):
+                reconcile._file_text(answer)
+
+    def test_gh_file_text_uses_the_contents_path(self):
+        gh = reconcile.GhApi("perpetua-labs/state")
+        seen = []
+
+        def fake_gh(args, payload=None, lines=False):
+            seen.append(args)
+            return {"encoding": "base64", "content": base64.b64encode(b"{}").decode()}
+        gh._gh = fake_gh
+        self.assertEqual(gh.file_text("perpetua-labs/state", reconcile.LEDGER_PATH), "{}")
+        self.assertEqual(seen, [["repos/perpetua-labs/state/contents/"
+                                 ".credo/process/state.json?ref=main"]])
+
+    def test_ledger_lock_is_none_when_free_and_the_lock_when_held(self):
+        self.assertIsNone(reconcile.ledger_lock(FakeApi(ledger={"lock": None})))
+        held = {"holder": "wake-x", "fence": 1, "lease_until": "2026-12-21T11:00:00Z"}
+        self.assertEqual(reconcile.ledger_lock(FakeApi(ledger={"lock": held})), held)
+
+    def test_ledger_without_lock_field_raises(self):
+        with self.assertRaises(ValueError):
+            reconcile.ledger_lock(FakeApi(ledger={"fence": 1}))
+
+    def test_dot_login_is_the_dot_account(self):
+        self.assertEqual(reconcile.DOT_LOGIN, "perpetua-git")
+        self.assertEqual(reconcile.LEDGER_REPO, "perpetua-labs/state")
 
 
 class FixtureSyncTests(unittest.TestCase):
