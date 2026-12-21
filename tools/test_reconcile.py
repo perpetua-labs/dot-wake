@@ -24,7 +24,7 @@ def body(created_by="owner", type_="feature", priority="normal", **extra):
         ("Type", type_),
         ("Priority", priority),
         ("Target repo", "core"),
-        ("Model tier", "agent decides"),
+        ("Model and effort (wish)", "agent decides"),
         ("Owner gate", "none"),
         ("Implemented", "- (not started)"),
         ("Verify", "- tests: pending"),
@@ -126,6 +126,16 @@ class WorkflowBodyTests(unittest.TestCase):
 class ParseTests(unittest.TestCase):
     def test_form_body_is_formatted(self):
         self.assertTrue(reconcile.is_formatted(reconcile.parse_sections(body())))
+
+    def test_model_field_new_and_old_name(self):
+        # Q49: the form field is now "Model and effort (wish)"; old issues keep "Model tier"
+        old = body().replace("### Model and effort (wish)\n", "### Model tier\n")
+        self.assertIn("### Model tier\n", old)
+        for text in (body(), old):
+            self.assertTrue(reconcile.is_formatted(reconcile.parse_sections(text)))
+        for name in ("Model and effort (wish)", "Model tier"):
+            twice = body() + "\n\n### %s\n\nx\n\n### %s\n\ny" % (name, name)
+            self.assertIn(name, reconcile.duplicate_sections(twice))
 
     def test_free_text_is_raw(self):
         self.assertFalse(reconcile.is_formatted(reconcile.parse_sections("fix the thing => go")))

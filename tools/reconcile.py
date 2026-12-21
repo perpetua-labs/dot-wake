@@ -34,7 +34,8 @@ TYPES = ["bug", "feature", "optimization", "chore", "question"]
 PRIORITIES = ["critical", "high"]
 
 # Section headings that make an issue "formatted" (issue form library
-# .github/ISSUE_TEMPLATE/item.yml). Parent, Model tier, ui and clarify_owner are optional.
+# .github/ISSUE_TEMPLATE/item.yml). Parent, Model and effort (wish) (old issues: Model tier),
+# ui and clarify_owner are optional.
 REQUIRED_SECTIONS = [
     "Requirement (verbatim)",
     "Success Criteria (= DoD)",
@@ -116,7 +117,8 @@ def parse_sections(body):
 
 
 # Form sections (library .github/ISSUE_TEMPLATE/item.yml); only these names are logged.
-FORM_SECTIONS = REQUIRED_SECTIONS + ["Parent", "Model tier", "ui", "clarify_owner"]
+FORM_SECTIONS = REQUIRED_SECTIONS + ["Parent", "Model and effort (wish)", "Model tier", "ui",
+                                     "clarify_owner"]
 
 
 def duplicate_sections(body):

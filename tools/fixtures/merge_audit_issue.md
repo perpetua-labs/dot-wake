@@ -28,7 +28,7 @@ critical
 
 core
 
-### Model tier
+### Model and effort (wish)
 
 Sol low (audit, review)
 

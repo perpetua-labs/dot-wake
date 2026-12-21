@@ -38,7 +38,7 @@ normal
 
 library
 
-### Model tier
+### Model and effort (wish)
 
 Astra low (any implementation)
 
