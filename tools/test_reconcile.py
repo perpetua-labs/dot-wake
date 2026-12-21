@@ -2,6 +2,7 @@
 
 import base64
 import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -26,7 +27,7 @@ def body(created_by="owner", type_="feature", priority="normal", **extra):
         ("Parent", "none"),
         ("Type", type_),
         ("Priority", priority),
-        ("Target repo", "core"),
+        ("Target repo", "repo-a"),
         ("Model and effort (wish)", "agent decides"),
         ("Owner gate", "none"),
         ("Implemented", "- (not started)"),
@@ -150,6 +151,23 @@ class FakeApi(EditWakeStore):
 
     def comment(self, number, text):
         self.calls.append(("comment", number, text))
+
+    def org_repos(self, org):
+        self.calls.append(("org", org))
+        return [repo_entry("repo-a")]
+
+
+def repo_entry(name, rid=1, private=False, has_issues=True, archived=False, visibility=None):
+    """One entry of the org repository list (GET orgs/<org>/repos)."""
+    return {"name": name, "id": rid, "private": private, "has_issues": has_issues,
+            "archived": archived,
+            "visibility": visibility or ("private" if private else "public")}
+
+
+def one_repo(api):
+    """make_api hook of main() for one issue repository served by api (also reader and
+    dot-wake api)."""
+    return lambda: (api, api, lambda full, log_name: api)
 
 
 def labeled(name, ts, actor="perpetua-git"):
@@ -352,7 +370,7 @@ class PlanTests(unittest.TestCase):
                 lambda: ev, lambda: co)
             self.assertEqual(actions, [], gate)
 
-    APPROVAL_URL = "https://github.com/perpetua-labs/library/issues/32#issuecomment-%d"
+    APPROVAL_URL = "https://github.com/perpetua-labs/repo-a/issues/32#issuecomment-%d"
 
     def plan_go_at_gate(self, events, comments, gate="money", author="perpetua-git",
                         created_by="agent", text=None):
@@ -581,6 +599,24 @@ class PlanTests(unittest.TestCase):
         actions, _ = self.plan(issue(43, ["feature"], text=text, author="perpetua-git"))
         self.assertEqual(actions, [("add", "clarify")])
 
+    def test_outsider_issue_with_agent_field_is_not_lifted(self):
+        # 21-coldread-47 M2: the field alone is body text anyone can write; the lift also
+        # needs an owner login as author (automation opens agent issues under it)
+        text = body(created_by="agent", type_="chore")
+        for author in ("some-outsider", None):
+            actions, notes = self.plan(issue(45, ["chore"], text=text, author=author))
+            self.assertEqual(actions, [("add", "clarify")], author)
+            self.assertIn("agent field on an issue not opened by an owner login or the dot account, not lifted "
+                          "-> clarify", notes)
+            actions, _ = self.plan(issue(46, ["clarify", "chore"], text=text, author=author))
+            self.assertEqual(actions, [], author)
+        # the same body under the owner login is lifted
+        actions, _ = self.plan(issue(47, ["clarify", "chore"], text=text, author=OWNER.upper()))
+        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
+        # and under the dot's account, which opens chore issues (DOT_LOGIN)
+        actions, _ = self.plan(issue(48, ["clarify", "chore"], text=text, author="perpetua-git"))
+        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
+
     def test_owner_issue_in_clarify_stays(self):
         actions, _ = self.plan(issue(6, ["clarify", "feature"]))
         self.assertEqual(actions, [])
@@ -676,7 +712,7 @@ class GateHistoryTests(unittest.TestCase):
     """13-audit-7 A7-2: an approval counts only after the last change of the gate into
     its current value, taken from the body edit history (gate_since)."""
 
-    URL = "https://github.com/perpetua-labs/library/issues/32#issuecomment-%d"
+    URL = "https://github.com/perpetua-labs/repo-a/issues/32#issuecomment-%d"
     CREATED = "2026-12-20T09:00:00Z"
 
     def text(self, gate, cid):
@@ -804,7 +840,7 @@ class GateTimeTests(unittest.TestCase):
     is not recorded, so it may have set the gate); without edits, the issue creation.
     An approval must be newer than that time."""
 
-    URL = "https://github.com/perpetua-labs/library/issues/32#issuecomment-%d"
+    URL = "https://github.com/perpetua-labs/repo-a/issues/32#issuecomment-%d"
     CREATED = "2026-12-20T09:00:00Z"
     BACK = [("remove", "go"), ("add", "clarify")]
 
@@ -869,7 +905,7 @@ class ApprovalLineEditTests(unittest.TestCase):
     so the approval written in state README step 6 b still holds in step 7 of the same run.
     Any other body edit keeps the V26 rules."""
 
-    URL = "https://github.com/perpetua-labs/library/issues/32#issuecomment-%d"
+    URL = "https://github.com/perpetua-labs/repo-a/issues/32#issuecomment-%d"
     CREATED = "2026-12-20T09:00:00Z"
     BACK = [("remove", "go"), ("add", "clarify")]
 
@@ -947,7 +983,7 @@ class EditsReadTests(unittest.TestCase):
     """The body edit read: pages, cursor, errors without content."""
 
     def test_pages_are_followed_with_the_cursor(self):
-        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        api = reconcile.HttpApi("perpetua-labs/repo-a", "t")
         pages = [{"data": {"repository": {"issue": {"userContentEdits": {
                       "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
                       "nodes": [{"editedAt": "t1", "diff": "a"}]}}}}},
@@ -964,10 +1000,10 @@ class EditsReadTests(unittest.TestCase):
         self.assertEqual([n["editedAt"] for n in nodes], ["t1", "t2"])
         self.assertEqual([v["after"] for v in sent], [None, "c1"])
         self.assertEqual((sent[0]["owner"], sent[0]["name"], sent[0]["number"]),
-                         ("perpetua-labs", "library", 19))
+                         ("perpetua-labs", "repo-a", 19))
 
     def test_graphql_post_goes_to_the_graphql_endpoint(self):
-        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        api = reconcile.HttpApi("perpetua-labs/repo-a", "t")
         seen = []
         answer = {"data": {"repository": {"issue": {"userContentEdits": {
             "pageInfo": {"hasNextPage": False}, "nodes": []}}}}}
@@ -980,20 +1016,20 @@ class EditsReadTests(unittest.TestCase):
         self.assertEqual(seen, [("POST", reconcile.GRAPHQL_URL)])
 
     def test_graphql_errors_become_api_error_without_content(self):
-        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        api = reconcile.HttpApi("perpetua-labs/repo-a", "t")
         api.graphql = lambda payload: {"errors": [{"message": "secret detail"}]}
         with self.assertRaises(reconcile.ApiError) as ctx:
             api.edits(19)
         self.assertNotIn("secret", str(ctx.exception))
 
     def test_missing_issue_in_answer_is_api_error(self):
-        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        api = reconcile.HttpApi("perpetua-labs/repo-a", "t")
         api.graphql = lambda payload: {"data": {"repository": {"issue": None}}}
         with self.assertRaises(reconcile.ApiError):
             api.edits(19)
 
     def test_gh_transport_posts_the_same_query(self):
-        gh = reconcile.GhApi("perpetua-labs/library")
+        gh = reconcile.GhApi("perpetua-labs/repo-a")
         seen = []
 
         def fake_gh(args, payload=None, lines=False):
@@ -1071,7 +1107,7 @@ class RunTests(unittest.TestCase):
         agent = body(created_by="agent", type_="bug")
         api = FakeApi([issue(1, ["clarify", "bug"], text=agent),
                        issue(2, ["clarify", "bug"], text=agent)], fail_remove={1})
-        code = reconcile.main([], out=lambda s: None, make_api=lambda repo: (api, api))
+        code = reconcile.main([], out=lambda s: None, make_api=one_repo(api))
         self.assertEqual(code, 1)
         self.assertIn(("add", 2, ("go",)), api.calls)
 
@@ -1082,7 +1118,7 @@ class StopTests(unittest.TestCase):
     def main(self, roots):
         api = FakeApi(self.AGENT(), roots=roots)
         lines = []
-        code = reconcile.main([], out=lines.append, make_api=lambda repo: (api, api))
+        code = reconcile.main([], out=lines.append, make_api=one_repo(api))
         return code, lines, api
 
     def test_no_stop_anywhere_reconciles(self):
@@ -1356,7 +1392,8 @@ class EditWakeTests(unittest.TestCase):
             [go_issue(5, "2026-12-21T11:59:00Z")],
             last={5: reconcile.ApiError("GraphQL read of the last change failed", None)})
         self.assertEqual((posted, errors), ([], 1))
-        self.assertTrue(any(line.startswith("wake: error: GraphQL") for line in lines))
+        self.assertTrue(any(line.startswith("wake: error: go issue #5: GraphQL")
+                            for line in lines))
 
     def test_debounced_run_reads_neither_lock_nor_actor(self):
         posted, _, _, _ = self.run_wake(
@@ -1542,7 +1579,7 @@ class EditWakeTests(unittest.TestCase):
     def test_stop_means_no_wake(self):
         api = FakeApi([go_issue(5, "2026-12-21T11:59:00Z")],
                       roots={"perpetua-labs/state": ["STOP"]})
-        code = reconcile.main([], out=lambda s: None, make_api=lambda repo: (api, api))
+        code = reconcile.main([], out=lambda s: None, make_api=one_repo(api))
         self.assertEqual((code, api.calls), (0, []))
 
     def test_main_posts_wake_through_stop_api(self):
@@ -1551,7 +1588,7 @@ class EditWakeTests(unittest.TestCase):
             # main() uses the wall clock: a comment long before it keeps the debounce out
             pr, fail = [comment("bot", "2026-12-20T08:00:00Z")], False
         api = Both([go_issue(5, "2026-12-21T11:59:00Z")])
-        code = reconcile.main([], out=lambda s: None, make_api=lambda repo: (api, api))
+        code = reconcile.main([], out=lambda s: None, make_api=one_repo(api))
         self.assertEqual(code, 0)
         self.assertIn(("comment", 1, "wake"), api.calls)
         self.assertEqual([p[:3] for p in api.puts], [
@@ -1787,7 +1824,7 @@ def label_event(at, login):
 
 class LastChangeAndLedgerTests(unittest.TestCase):
     def api_with(self, answer):
-        api = reconcile.HttpApi("perpetua-labs/library", "t")
+        api = reconcile.HttpApi("perpetua-labs/repo-a", "t")
         self.payloads = []
 
         def graphql(payload):
@@ -1842,7 +1879,7 @@ class LastChangeAndLedgerTests(unittest.TestCase):
                                                                     HUMAN)]))
         api.recent_changes(5)
         self.assertEqual(self.payloads[0]["variables"],
-                         {"owner": "perpetua-labs", "name": "library", "number": 5})
+                         {"owner": "perpetua-labs", "name": "repo-a", "number": 5})
 
     def test_no_change_gives_an_empty_list(self):
         self.assertEqual(self.api_with(last_change_answer()).recent_changes(5), [])
@@ -1973,6 +2010,365 @@ class LastChangeAndLedgerTests(unittest.TestCase):
         self.assertEqual(reconcile.LEDGER_REPO, "perpetua-labs/state")
 
 
+HIDDEN = "hidden-zeta"  # invented name of a private repository; must never reach the log
+
+
+class OrgReader(FakeApi):
+    """Reader of the org listing and the ledger; the org list is set per test."""
+
+    def __init__(self, entries, **kw):
+        super().__init__(**kw)
+        self.entries = entries
+
+    def org_repos(self, org):
+        self.calls.append(("org", org))
+        if isinstance(self.entries, Exception):
+            raise self.entries
+        return self.entries
+
+
+class UnreadableRepo(FakeApi):
+    def __init__(self, exc):
+        super().__init__()
+        self.exc = exc
+
+    def open_issues(self):
+        self.calls.append(("list",))
+        raise self.exc
+
+
+class CountingApi(FakeApi):
+    def open_issues(self):
+        self.calls.append(("list",))
+        return self.issues
+
+
+def org_main(entries, apis, argv=(), reader=None, wake=None):
+    """Run main() over an org listing; apis: repo name -> api. Returns (code, lines, made)."""
+    reader = reader or OrgReader(entries)
+    wake = wake or WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+    made = []
+
+    def repo_api(full, log_name):
+        made.append((full, log_name))
+        return apis[full.split("/", 1)[1]]
+    lines = []
+    code = reconcile.main(list(argv), out=lines.append,
+                          make_api=lambda: (reader, wake, repo_api))
+    return code, lines, made
+
+
+def AGENT_CLARIFY(n):  # noqa: N802 - reads like a constant in the tests
+    return issue(n, ["clarify", "bug"], text=body(created_by="agent", type_="bug"))
+
+
+class IssueRepositoryTests(unittest.TestCase):
+    """Item 21 stage 2: every issue repository of the org (state README, Terms, repo-list)."""
+
+    def test_discover_follows_repo_list(self):
+        entries = [repo_entry("Repo-A", 11), repo_entry("noissues", 12, has_issues=False),
+                   repo_entry("old", 13, archived=True),
+                   repo_entry(HIDDEN, 14, private=True)]
+        made = []
+        targets, errors = reconcile.discover(
+            OrgReader(entries), "perpetua-labs", [],
+            lambda full, name: made.append((full, name)) or full, lambda s: None)
+        self.assertEqual(errors, 0)
+        self.assertEqual(made, [("perpetua-labs/Repo-A", "repo-a"),
+                                ("perpetua-labs/%s" % HIDDEN, "repo-14")])
+        self.assertEqual([t.log_name for t in targets], ["repo-a", "repo-14"])
+
+    def test_log_name_public_only_when_the_api_says_public(self):
+        name = reconcile.log_name
+        self.assertEqual(name(repo_entry("Repo-B", 5)), "repo-b")
+        self.assertEqual(name(repo_entry(HIDDEN, 6, private=True)), "repo-6")
+        # internal, missing or contradicting visibility: hidden (fail closed)
+        self.assertEqual(name(repo_entry(HIDDEN, 7, visibility="internal")), "repo-7")
+        entry = repo_entry(HIDDEN, 8)
+        del entry["private"]
+        self.assertEqual(name(entry), "repo-8")
+        entry = repo_entry(HIDDEN, 9)
+        del entry["visibility"]
+        self.assertEqual(name(entry), "repo-9")
+        self.assertEqual(name(repo_entry(HIDDEN, "x", private=True)), "repo-private")
+        self.assertEqual(name(repo_entry(HIDDEN, True, private=True)), "repo-private")
+
+    def test_every_repo_is_reconciled_and_the_private_name_never_logged(self):
+        pub, hid = FakeApi([AGENT_CLARIFY(3)]), FakeApi([AGENT_CLARIFY(3), issue(4, ["go"],
+                                                                                text="x")])
+        code, lines, _ = org_main([repo_entry("repo-a", 1), repo_entry(HIDDEN, 77, private=True)],
+                                  {"repo-a": pub, HIDDEN: hid})
+        self.assertEqual(code, 0)
+        for api in (pub, hid):
+            self.assertIn(("add", 3, ("go",)), api.calls)
+        self.assertIn(("remove", 4, "go"), hid.calls)
+        log = "\n".join(lines)
+        self.assertNotIn(HIDDEN, log)
+        self.assertIn("repo-a#3 fix add=[go] remove=[clarify]", lines)
+        self.assertIn("repo-77#3 fix add=[go] remove=[clarify]", lines)
+        self.assertIn("repo-77#4 raw", lines)
+        self.assertIn("repos=2 unreadable=0", lines[-1])
+
+    def test_unreadable_repo_is_skipped_red_and_unnamed(self):
+        err = reconcile.ApiError("HTTP 403 on GET repos/perpetua-labs/%s/issues" % HIDDEN, 403)
+        bad, good = UnreadableRepo(err), FakeApi([AGENT_CLARIFY(3)])
+        code, lines, _ = org_main([repo_entry(HIDDEN, 77, private=True), repo_entry("repo-a", 1)],
+                                  {HIDDEN: bad, "repo-a": good})
+        self.assertEqual(code, 1)
+        self.assertEqual(bad.calls, [("list",)])  # no write in the unreadable repo
+        self.assertIn(("add", 3, ("go",)), good.calls)
+        self.assertNotIn(HIDDEN, "\n".join(lines))
+        # a hidden repository's error shows type and status only, never the message
+        self.assertIn("repo-77 error: issue list unreadable, repository skipped "
+                      "(ApiError HTTP 403)", lines)
+        self.assertIn("unreadable=1", lines[-1])
+        self.assertIn("errors=1", lines[-1])
+
+    def test_org_list_error_does_nothing_and_ends_red(self):
+        api = FakeApi([AGENT_CLARIFY(3)])
+        reader = OrgReader(reconcile.ApiError("HTTP 502 on GET orgs/perpetua-labs/repos", 502))
+        code, lines, made = org_main(None, {"repo-a": api}, reader=reader)
+        self.assertEqual((code, made, api.calls), (1, [], []))
+        self.assertTrue(any(line.startswith("error: ") for line in lines))
+
+    def test_org_list_without_issue_repository_ends_red(self):
+        code, lines, made = org_main([repo_entry("repo-a", 1, archived=True)], {})
+        self.assertEqual((code, made), (1, []))
+        self.assertIn("error: no issue repository found in the org, nothing reconciled", lines)
+
+    def test_malformed_org_entry_is_an_error_not_a_guess(self):
+        api = FakeApi([AGENT_CLARIFY(3)])
+        code, lines, made = org_main([{"id": 3, "private": True}, repo_entry("repo-a", 1)],
+                                     {"repo-a": api})
+        self.assertEqual(code, 1)
+        self.assertEqual(made, [("perpetua-labs/repo-a", "repo-a")])
+        self.assertIn("error: 1 org list entry without a usable name, skipped", lines)
+
+    def test_one_list_read_per_repository(self):
+        apis = {"repo-a": CountingApi([AGENT_CLARIFY(3)]),
+                HIDDEN: CountingApi([issue(5, ["go", "feature"])])}
+        reader = OrgReader([repo_entry("repo-a", 1), repo_entry(HIDDEN, 2, private=True)])
+        org_main(None, apis, reader=reader)
+        for api in apis.values():
+            self.assertEqual([c for c in api.calls if c[0] == "list"], [("list",)])
+        self.assertEqual([c for c in reader.calls if c[0] == "org"], [("org", "perpetua-labs")])
+
+    def test_repo_option_restricts_and_unknown_names_are_counted_not_named(self):
+        apis = {"repo-a": FakeApi([AGENT_CLARIFY(3)]), "repo-b": FakeApi([AGENT_CLARIFY(4)])}
+        code, lines, made = org_main([repo_entry("repo-a", 1), repo_entry("repo-b", 2)], apis,
+                                     argv=["--repo", "perpetua-labs/Repo-B", "--repo", "nosuch"])
+        self.assertEqual(made, [("perpetua-labs/repo-b", "repo-b")])
+        self.assertEqual(code, 1)
+        self.assertIn("error: 1 --repo name(s) are no issue repository of the org", lines)
+        self.assertNotIn("nosuch", "\n".join(lines))
+        self.assertEqual(apis["repo-a"].calls, [])
+
+    def test_repo_option_of_another_owner_is_refused(self):
+        apis = {"repo-a": FakeApi([AGENT_CLARIFY(3)])}
+        code, lines, made = org_main([repo_entry("repo-a", 1)], apis,
+                                     argv=["--repo", "other/repo-a"])
+        self.assertEqual((code, made), (1, []))
+
+    def test_edit_wake_covers_go_issues_of_every_repository(self):
+        pub = FakeApi([go_issue(5, "2026-12-21T10:00:00Z")])
+        hid = FakeApi([go_issue(5, "2026-12-21T11:59:00Z")], last={5: HUMAN})
+        reader = OrgReader([repo_entry("repo-a", 1), repo_entry(HIDDEN, 9, private=True)],
+                           ledger={"lock": None, "runs": [{"time": "2026-12-21T11:00:00Z"}]})
+        wake = WakeApi(())
+        lines = []
+        targets, _ = reconcile.discover(reader, "perpetua-labs", [],
+                                        lambda full, name: {"repo-a": pub, HIDDEN: hid}[
+                                            full.split("/")[1]], lines.append)
+        reconcile.run(None, out=lines.append, wake_api=wake, now=NOW, targets=targets,
+                      reader=reader)
+        self.assertIn(("comment", 1, "wake"), wake.calls)
+        self.assertIn(("last", 5), hid.calls)
+        self.assertNotIn(("last", 5), pub.calls)  # updated before the reference
+        self.assertIn("wake: go issue repo-9#5 changed by another account since the last wake",
+                      lines)
+        self.assertNotIn(HIDDEN, "\n".join(lines))
+
+    def test_wake_still_runs_when_one_repository_is_unreadable(self):
+        # a wake adds work and removes nothing, so the readable repositories still count
+        ok = FakeApi([go_issue(5, "2026-12-21T11:59:00Z")], last={5: HUMAN})
+        bad = UnreadableRepo(reconcile.ApiError("HTTP 500 on GET x", 500))
+        reader = OrgReader([], ledger={"lock": None, "runs": [{"time": "2026-12-21T11:00:00Z"}]})
+        wake = WakeApi(())
+        targets = [reconcile.Target(bad, "repo-2"), reconcile.Target(ok, "repo-a")]
+        _, errors = reconcile.run(None, out=lambda s: None, wake_api=wake, now=NOW,
+                                  targets=targets, reader=reader)
+        self.assertEqual(errors, 1)
+        self.assertIn(("comment", 1, "wake"), wake.calls)
+
+    def test_ledger_is_read_through_the_reader(self):
+        ok = FakeApi([go_issue(5, "2026-12-21T11:59:00Z")], last={5: HUMAN})
+        reader = OrgReader([], ledger={"lock": None, "runs": [{"time": "2026-12-21T11:00:00Z"}]})
+        reconcile.run(None, out=lambda s: None, wake_api=WakeApi(()), now=NOW,
+                      targets=[reconcile.Target(ok, "repo-a")], reader=reader)
+        self.assertIn(("file", reconcile.LEDGER_REPO, reconcile.LEDGER_PATH), reader.calls)
+        self.assertNotIn(("file", reconcile.LEDGER_REPO, reconcile.LEDGER_PATH), ok.calls)
+
+
+class ColdReadFixTests(unittest.TestCase):
+    """Fix round of 21-coldread-47 (M3, M4, N1, N2, N3)."""
+
+    def test_failing_wake_candidate_counts_and_the_next_repository_still_wakes(self):
+        # P4: the newest candidate (repo A, 11:00) cannot be read; the owner edit in repo B
+        # (10:30) still wakes, and the run stays red
+        a = FakeApi([go_issue(7, "2026-12-21T11:00:00Z")],
+                    last={7: reconcile.ApiError("HTTP 502 on POST graphql", 502)})
+        b = FakeApi([go_issue(5, "2026-12-21T10:30:00Z")], last={5: HUMAN})
+        reader = OrgReader([], ledger={"lock": None, "runs": [{"time": "2026-12-21T10:00:00Z"}]})
+        wake = WakeApi(())
+        lines = []
+        targets = [reconcile.Target(a, "repo-a", "perpetua-labs/repo-a"),
+                   reconcile.Target(b, "repo-b", "perpetua-labs/repo-b")]
+        _, errors = reconcile.run(None, out=lines.append, wake_api=wake, now=NOW,
+                                  targets=targets, reader=reader)
+        self.assertEqual(errors, 1)
+        self.assertIn(("last", 7), a.calls)
+        self.assertIn(("last", 5), b.calls)
+        self.assertIn(("comment", 1, "wake"), wake.calls)
+        self.assertIn("wake: error: go issue repo-a#7: HTTP 502 on POST graphql", lines)
+        self.assertIn("errors=1", lines[-1])
+
+    def test_failing_hidden_wake_candidate_shows_type_and_status_only(self):
+        a = FakeApi([go_issue(7, "2026-12-21T11:00:00Z")],
+                    last={7: reconcile.ApiError("HTTP 502 on %s" % HIDDEN, 502)})
+        reader = OrgReader([], ledger={"lock": None, "runs": [{"time": "2026-12-21T10:00:00Z"}]})
+        lines = []
+        _, errors = reconcile.run(None, out=lines.append, wake_api=WakeApi(()), now=NOW,
+                                  targets=[reconcile.Target(a, "repo-9", hidden=True)],
+                                  reader=reader)
+        self.assertEqual(errors, 1)
+        self.assertIn("wake: error: go issue repo-9#7: ApiError HTTP 502", lines)
+        self.assertNotIn(HIDDEN, "\n".join(lines))
+
+    def test_summary_counts_the_discovery_errors(self):
+        api = FakeApi([AGENT_CLARIFY(3)])
+        code, lines, _ = org_main([{"id": 3, "private": True}, repo_entry("repo-a", 1)],
+                                  {"repo-a": api})
+        self.assertEqual(code, 1)
+        self.assertTrue(lines[-1].startswith("summary: "))
+        self.assertIn("errors=1", lines[-1])
+
+    def test_summary_counts_discovery_and_run_errors_together(self):
+        bad = UnreadableRepo(reconcile.ApiError("HTTP 500 on GET x", 500))
+        code, lines, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": bad},
+                                  argv=["--repo", "repo-a", "--repo", "nosuch"])
+        self.assertEqual(code, 1)
+        self.assertIn("errors=2", lines[-1])
+
+    def test_malformed_ledger_time_is_not_echoed(self):
+        for ledger in ({"runs": [{"time": "leak-me-2026"}]}, {"runs": [{"time": "2026-1-1"}]}):
+            with self.assertRaises(ValueError) as ctx:
+                reconcile.newest_run_time(ledger)
+            self.assertNotIn(ledger["runs"][0]["time"], str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            reconcile.lock_held({"lease_until": "leak-me"}, reconcile._utc(NOW))
+        self.assertNotIn("leak-me", str(ctx.exception))
+
+    def test_private_repo_named_like_its_id_is_hidden(self):
+        entries = [repo_entry("repo-77", 77, private=True), repo_entry("repo-a", 1)]
+        targets, _ = reconcile.discover(OrgReader(entries), "perpetua-labs", [],
+                                        lambda full, name: None, lambda s: None)
+        shown = {t.log_name: t for t in targets}
+        self.assertTrue(shown["repo-77"].hidden)
+        self.assertFalse(shown["repo-a"].hidden)
+        self.assertEqual(shown["repo-77"].error_text(ValueError("detail text")), "ValueError")
+        self.assertEqual(shown["repo-a"].error_text(ValueError("detail text")), "detail text")
+
+    def test_hidden_repositories_sort_by_numeric_id(self):
+        entries = [repo_entry("zeta", 10, private=True), repo_entry("beta", 9, private=True),
+                   repo_entry("Repo-B", 3), repo_entry("noid", "x", private=True),
+                   repo_entry("repo-a", 4)]
+        targets, _ = reconcile.discover(OrgReader(entries), "perpetua-labs", [],
+                                        lambda full, name: None, lambda s: None)
+        self.assertEqual([t.log_name for t in targets],
+                         ["repo-a", "repo-b", "repo-9", "repo-10", "repo-private"])
+
+
+class ParallelLabelTests(unittest.TestCase):
+    """The label `parallel` (item 20) is neither status, type nor priority: never touched."""
+
+    def test_formatted_go_issue_keeps_parallel(self):
+        actions, _ = reconcile.plan_issue(issue(1, ["go", "feature", "parallel"]), lambda: [])
+        self.assertEqual(actions, [])
+
+    def test_raw_issue_loses_status_but_keeps_parallel(self):
+        actions, _ = reconcile.plan_issue(issue(2, ["go", "parallel"], text="x"), lambda: [])
+        self.assertEqual([a for a in actions if a[0] != "comment"], [("remove", "go")])
+
+    def test_status_type_and_priority_cleanup_keep_parallel(self):
+        events = [labeled("go", "2026-12-21T10:00:00Z"), labeled("blocked", "2026-12-21T11:00:00Z"),
+                  labeled("bug", "2026-12-21T10:00:00Z")]
+        labels = ["go", "blocked", "feature", "bug", "critical", "high", "parallel"]
+        actions, _ = reconcile.plan_issue(issue(3, labels), lambda: events)
+        self.assertNotIn(("remove", "parallel"), actions)
+        self.assertIn(("remove", "go"), actions)
+        self.assertIn(("remove", "bug"), actions)
+        self.assertIn(("remove", "high"), actions)
+
+    def test_agent_clarify_to_go_keeps_parallel(self):
+        text = body(created_by="agent", type_="bug")
+        actions, _ = reconcile.plan_issue(issue(4, ["clarify", "bug", "parallel"], text=text),
+                                          lambda: [])
+        self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
+
+
+class RedactionTests(unittest.TestCase):
+    """Errors of a hidden repository never carry its name (Actions logs are public)."""
+
+    def test_http_error_path_names_the_log_name(self):
+        import urllib.error
+        import urllib.request
+        orig = urllib.request.urlopen
+
+        def boom(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 404, "nf", {}, None)
+        urllib.request.urlopen = boom
+        try:
+            api = reconcile.HttpApi("perpetua-labs/" + HIDDEN.upper(), "t", "repo-3")
+            with self.assertRaises(reconcile.ApiError) as ctx:
+                api.events(5)
+        finally:
+            urllib.request.urlopen = orig
+        self.assertNotIn(HIDDEN, str(ctx.exception).lower())
+        self.assertIn("<repo-3>", str(ctx.exception))
+
+    def test_gh_error_path_names_the_log_name(self):
+        orig = reconcile.subprocess.run
+        reconcile.subprocess.run = lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd, 1, "", "gh: Not Found (HTTP 404)")
+        try:
+            with self.assertRaises(reconcile.ApiError) as ctx:
+                reconcile.GhApi("perpetua-labs/" + HIDDEN, "repo-3").comments(2)
+        finally:
+            reconcile.subprocess.run = orig
+        self.assertNotIn(HIDDEN, str(ctx.exception))
+
+    def test_run_scrubs_any_exception_text_of_a_hidden_repo(self):
+        class Leaky(FakeApi):
+            def events(self, number):
+                raise ValueError("bad answer from perpetua-labs/%s" % HIDDEN.upper())
+        api = Leaky([issue(8, ["go", "blocked", "feature"])])
+        lines = []
+        reconcile.run(None, out=lines.append,
+                      targets=[reconcile.Target(api, "repo-3", "perpetua-labs/" + HIDDEN)])
+        self.assertNotIn(HIDDEN, "\n".join(lines).lower())
+        self.assertTrue(any(line.startswith("repo-3#8 error:") for line in lines))
+
+    def test_org_repos_reads_the_repo_list_endpoint(self):
+        api = reconcile.HttpApi(reconcile.LEDGER_REPO, "t")
+        paths = []
+        api._paged = lambda path: paths.append(path) or []
+        api.org_repos("perpetua-labs")
+        gh = reconcile.GhApi(reconcile.LEDGER_REPO)
+        gh._paged = lambda path: paths.append(path) or []
+        gh.org_repos("perpetua-labs")
+        self.assertEqual(paths, ["orgs/perpetua-labs/repos?type=all&per_page=100"] * 2)
+
+
 class LedgerToleranceSyncTests(unittest.TestCase):
     """LEDGER_LEASE_TOLERANCE equals LEASE_TOLERANCE of state tools/ledger.py (A8-9). Needs a
     state checkout (PERPETUA_STATE or ../state); without one the test is skipped, unless
@@ -1993,49 +2389,94 @@ class LedgerToleranceSyncTests(unittest.TestCase):
                          datetime.timedelta(minutes=int(found.group(1))))
 
 
-class FixtureSyncTests(unittest.TestCase):
-    """Fixtures equal what the library generators produce (drift check). They need a
-    library checkout (PERPETUA_LIBRARY or ../library) and are skipped without one,
-    unless PERPETUA_LIBRARY_REQUIRED is set (tests.yml on main): then they fail."""
+def digest(text):
+    """Short sha256 of a text: the only form in which source text may reach the test log."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
-    def library(self, *parts):
+
+def shown_sections(names):
+    """Form section names (fixed constants) of names, and how many other names there are:
+    a mismatch never prints a heading read from the private source."""
+    known = [name for name in names if name in reconcile.FORM_SECTIONS]
+    return "%s; %d other" % (", ".join(known) or "none", len(names) - len(known))
+
+
+class FixtureSyncTests(unittest.TestCase):
+    """Fixtures equal what the spec generators produce (drift check). They need a checkout
+    of the spec repository (PERPETUA_LIBRARY or the sibling checkout) and are skipped
+    without one, unless PERPETUA_LIBRARY_REQUIRED is set (tests.yml on main): then they
+    fail. The test log is public and the sources are private, so a mismatch names only
+    digests and form section names, never source text, paths or the repository name
+    (21-coldread-47 M5); the generator inputs are neutral repository names."""
+
+    def source(self, *parts):
         path = os.path.join(LIBRARY_DIR, *parts)
         if not os.path.isfile(path):
             if os.environ.get("PERPETUA_LIBRARY_REQUIRED"):  # CI on main: no silent skip
-                self.fail("no library checkout at %s" % LIBRARY_DIR)
-            self.skipTest("no library checkout at %s (set PERPETUA_LIBRARY)" % LIBRARY_DIR)
+                self.fail("no spec checkout found (PERPETUA_LIBRARY)")
+            self.skipTest("no spec checkout found (set PERPETUA_LIBRARY)")
         return path
 
+    def assert_same_text(self, fixture_text, generated, what):
+        if fixture_text == generated:
+            return
+        got = reconcile.parse_sections(generated)
+        want = reconcile.parse_sections(fixture_text)
+        differ = [name for name in sorted(set(got) | set(want)) if got.get(name) != want.get(name)]
+        self.fail("%s differs from its generator (sha256 %s, generated %s; sections: %s)"
+                  % (what, digest(fixture_text), digest(generated), shown_sections(differ)))
+
     def test_merge_audit_fixtures_equal_issue_body(self):
-        spec = importlib.util.spec_from_file_location(
-            "merge_audit_src", self.library(".github", "scripts", "merge_audit.py"))
-        ma = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(ma)
-        self.assertEqual(fixture("merge_audit_issue.md"), ma.issue_body(
-            "perpetua-labs/core", "a" * 40, 19, "no audit marker for the head SHA"))
-        self.assertEqual(fixture("merge_audit_direct_issue.md"), ma.issue_body(
-            "perpetua-labs/library", "b" * 40, None,
-            "direct push without PR by a non-owner account"))
+        path = self.source(".github", "scripts", "merge_audit.py")
+        failed = None
+        try:  # a traceback would print source lines: only the type name is kept
+            spec = importlib.util.spec_from_file_location("merge_audit_src", path)
+            ma = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(ma)
+            made = [ma.issue_body("perpetua-labs/repo-a", "a" * 40, 19,
+                                  "no audit marker for the head SHA"),
+                    ma.issue_body("perpetua-labs/repo-b", "b" * 40, None,
+                                  "direct push without PR by a non-owner account")]
+        except Exception as exc:  # noqa: BLE001 - any failure of the foreign generator
+            failed = type(exc).__name__
+        if failed:
+            self.fail("merge_audit.py generator failed: %s" % failed)
+        self.assert_same_text(fixture("merge_audit_issue.md"), made[0], "merge_audit_issue.md")
+        self.assert_same_text(fixture("merge_audit_direct_issue.md"), made[1],
+                              "merge_audit_direct_issue.md")
 
     def test_docs_watch_fixture_equals_workflow_body(self):
-        with open(self.library(".github", "workflows", "docs-watch.yml"), encoding="utf-8") as fh:
+        with open(self.source(".github", "workflows", "docs-watch.yml"), encoding="utf-8") as fh:
             src = fh.read()
         text = fixture("docs_watch_issue.md")
         # the fields loop of the workflow: "Name|value" pairs, $TYPE_LABEL and the run id
         # are replaced by the workflow env value and the fixture's run id 4242
-        loop = src.split("for f in", 1)[1].split("; do", 1)[0]
+        parts = src.split("for f in", 1)
+        self.assertEqual(len(parts), 2, "docs-watch.yml without the fields loop")
+        loop = parts[1].split("; do", 1)[0]
         pairs = re.findall(r'"([^"|]+)\|([^"]*)"', loop)
-        type_label = re.search(r"TYPE_LABEL:\s*(\S+)", src).group(1)
-        self.assertIn('echo "### Requirement (verbatim)"', src)
-        self.assertIn('echo "### Success Criteria (= DoD)"', src)
+        found = re.search(r"TYPE_LABEL:\s*(\S+)", src)
+        self.assertIsNotNone(found, "docs-watch.yml without TYPE_LABEL")
+        type_label = found.group(1)
+        for heading in ("Requirement (verbatim)", "Success Criteria (= DoD)"):
+            self.assertTrue('echo "### %s"' % heading in src,
+                            "docs-watch.yml without the heading " + heading)
         sections = reconcile.parse_sections(text)
-        self.assertEqual(list(sections), ["Requirement (verbatim)", "Success Criteria (= DoD)"]
-                         + [name for name, _ in pairs])
+        names = ["Requirement (verbatim)", "Success Criteria (= DoD)"] + [n for n, _ in pairs]
+        if list(sections) != names:
+            differ = sorted(set(sections) ^ set(names)) or names
+            self.fail("docs_watch_issue.md sections differ from the workflow (sections: %s)"
+                      % shown_sections(differ))
         for name, value in pairs:
             value = value.replace("$TYPE_LABEL", type_label).replace("$GITHUB_RUN_ID", "4242")
-            self.assertEqual(sections[name], value, name)
+            if sections.get(name) != value:
+                self.fail("docs_watch_issue.md section differs from the workflow (sections: %s;"
+                          " sha256 %s, workflow %s)" % (shown_sections([name]),
+                                                        digest(sections.get(name) or ""),
+                                                        digest(value)))
         for line in re.findall(r"^\s*echo '(- \[ \] .*|> .*)'\s*$", src, re.M):
-            self.assertIn(line, text)
+            self.assertTrue(line in text, "docs_watch_issue.md misses a workflow line "
+                            "(sha256 %s)" % digest(line))
 
 
 if __name__ == "__main__":

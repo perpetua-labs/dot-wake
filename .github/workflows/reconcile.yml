@@ -1,12 +1,15 @@
-# Label reconciler for the work queue in perpetua-labs/library (spec: library docs/work-system.md).
-# Runs here because this repository is public: runner minutes are free.
+# Label reconciler for the work queue in every issue repository of perpetua-labs (item 21;
+# spec: library docs/work-system.md). The repositories are read from the org list at runtime
+# (Issues on, not archived), never named here. Runs here because this repository is public:
+# runner minutes are free.
 #
-# Auth: the default GITHUB_TOKEN cannot read the private library. The repository secret
-# LIBRARY_TOKEN (fine-grained PAT, owner perpetua-labs, repos library + state; library
-# Issues read/write, state Contents read, Metadata read) is used instead. Without it the
-# run logs "skip" and ends green.
+# Auth: the default GITHUB_TOKEN cannot read private repositories. The repository secret
+# LIBRARY_TOKEN (fine-grained PAT, owner perpetua-labs, repository access All repositories;
+# Issues read/write, Contents read, Metadata read) is used instead. Without it the run logs
+# "skip" and ends green.
 #
-# Logs are public: tools/reconcile.py prints issue numbers and label names only.
+# Logs are public: tools/reconcile.py prints issue keys and label names only. A repository
+# that is not public by the org list is printed as repo-<id> (README, Issue repositories).
 # Not-Aus: while STOP exists on main of dot-wake or state the reconciler does nothing;
 # if state cannot be read it logs "cannot verify STOP", does nothing and ends red
 # (the secret is set but lacks a permission: a setup fault, never a silent green).
@@ -52,7 +55,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Reconcile library labels
+      - name: Reconcile issue labels
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -64,7 +67,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -z "$LIBRARY_TOKEN" ]; then
-            echo "skip: LIBRARY_TOKEN secret not set (see docs/owner-setup.md in library)"; exit 0
+            echo "skip: LIBRARY_TOKEN secret not set (see docs/owner-setup.md of the work system spec)"; exit 0
           fi
           gh api -H "Accept: application/vnd.github.raw" \
             "repos/$REPO/contents/tools/reconcile.py?ref=$GITHUB_SHA" > reconcile.py
