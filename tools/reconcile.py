@@ -8,9 +8,10 @@ The logs of this repository are public: output contains issue numbers, label
 names and counts only, never titles, bodies or comments.
 
 After the labels it wakes the dot at most once (comment `wake` on dot-wake PR #1) when an
-open `go` issue changed after the newest comment on PR #1, the ledger lock in
-perpetua-labs/state is free, and a change of such an issue was made by another account
-than the dot's (owner Q50 part 2; wake_step). Unknown actor: no wake.
+open `go` issue got a body edit or label change after the newest wake (owner Q50 part 2;
+wake_step). The reference is the newest of the last wake file, the newest comment on PR #1
+and the start of the newest ledger run. The ledger lock in perpetua-labs/state must not be
+held, and the change must come from another account than the dot's. Unknown actor: no wake.
 
 Before any write it checks STOP on main of perpetua-labs/dot-wake and
 perpetua-labs/state; when either has STOP or cannot be read, it does nothing
@@ -490,27 +491,22 @@ def _edit_nodes(graphql, repo, number):
     raise ApiError("too many body edit pages on issue %d" % number)
 
 
-# Newest change of one issue (owner Q50 part 2): the newest body edit or the newest of the
-# listed timeline events, one GraphQL call. Other event types have no actor here and count
-# as unknown only if they are the newest listed item, which then means no wake.
+# Newest change of one issue (owner Q50 part 2, A8-2): the newest body edit or label change,
+# one GraphQL call. Comments, close, reopen and title changes are not asked for: they never wake.
 LAST_CHANGE_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) {"
     " repository(owner: $owner, name: $name) { issue(number: $number) {"
     " userContentEdits(last: 1) { nodes { editedAt editor { login } } }"
-    " timelineItems(last: 1, itemTypes: [LABELED_EVENT, UNLABELED_EVENT, ISSUE_COMMENT,"
-    " CLOSED_EVENT, REOPENED_EVENT, RENAMED_TITLE_EVENT]) { nodes { __typename"
+    " timelineItems(last: 1, itemTypes: [LABELED_EVENT, UNLABELED_EVENT]) { nodes { __typename"
     " ... on LabeledEvent { createdAt actor { login } }"
-    " ... on UnlabeledEvent { createdAt actor { login } }"
-    " ... on IssueComment { createdAt author { login } }"
-    " ... on ClosedEvent { createdAt actor { login } }"
-    " ... on ReopenedEvent { createdAt actor { login } }"
-    " ... on RenamedTitleEvent { createdAt actor { login } } } } } } }"
+    " ... on UnlabeledEvent { createdAt actor { login } } } } } } }"
 )
 
 
 def _last_change(graphql, repo, number):
-    """Login of the account that made the newest change of an issue, or None when it is
-    unknown (no change found, no actor, or two accounts at the same newest time)."""
+    """(time, login) of the newest body edit or label change of an issue. time is None when
+    there is none; login is None when the actor is unknown (no actor, or two accounts at the
+    same newest time)."""
     owner, _, name = repo.partition("/")
     data = graphql({"query": LAST_CHANGE_QUERY, "variables": {
         "owner": owner, "name": name, "number": number}})
@@ -523,16 +519,15 @@ def _last_change(graphql, repo, number):
     for node in (issue.get("userContentEdits") or {}).get("nodes") or []:
         entries.append((node.get("editedAt"), (node.get("editor") or {}).get("login")))
     for node in (issue.get("timelineItems") or {}).get("nodes") or []:
-        actor = node.get("actor") or node.get("author") or {}
-        entries.append((node.get("createdAt"), actor.get("login")))
+        entries.append((node.get("createdAt"), (node.get("actor") or {}).get("login")))
     entries = [(when, login) for when, login in entries if when]
     if not entries:
-        return None
+        return None, None
     newest = max(when for when, _ in entries)
     logins = {login for when, login in entries if when == newest}
     if len(logins) != 1 or None in logins:
-        return None
-    return logins.pop()
+        return newest, None
+    return newest, logins.pop()
 
 
 def _file_text(answer):
@@ -777,22 +772,25 @@ def reconcile_issue(api, issue, dry_run, out):
     return 1, violations
 
 
-# Edit wake (owner Q50 part 2, decided 2026-12-21 01:27 and 01:33): an edit or label change
-# on a go issue wakes the dot through the usual wake comment on dot-wake PR #1. The reference
-# is the newest comment on PR #1 (any wake: this step, wake.yml, the credo bridge), so the
-# reconciler keeps no state and a skipped schedule run loses nothing. Several edits within
-# a few minutes give one wake: no wake while PR #1 got a comment in the last 5 minutes; the
-# next run (schedule every 10 minutes, or the dot's dispatch) catches up.
-# No wake while the ledger lock is held (a running dot sees the change at its checkpoints),
-# and none when the newest change of the issue was made by the dot's account (its own
-# writes must not wake it again). An unknown actor means no wake.
+# Edit wake (owner Q50 part 2, decided 2026-12-21 01:27, 01:33 and the audit 8 fix round):
+# a body edit or label change on a go issue wakes the dot through the usual wake comment on
+# dot-wake PR #1. The reference is the newest of three marks: the last wake in
+# state/last-wake.json (written by wake.yml; the reconciler's own wake comment is not recorded
+# there), the newest comment on PR #1, and the start of the newest run in the ledger. No mark
+# at all: no wake, a warning line (never a wake on every run). Several edits within a few
+# minutes give one wake: no wake while PR #1 got a comment in the last 5 minutes; the next run
+# catches up. No wake while the ledger lock is held (a running dot sees the change at its
+# checkpoints), and none when the newest change of the issue was made by the dot's account
+# (its own writes must not wake it again). An unknown actor means no wake.
 WAKE_REPO = STOP_REPOS[0]
 WAKE_PR = 1
 WAKE_BODY = "wake"
 WAKE_DEBOUNCE = datetime.timedelta(minutes=5)
+WAKE_STATE_PATH = "state/last-wake.json"  # {"last_wake", "source", "count"}, written by wake.yml
 DOT_LOGIN = "perpetua-git"
 LEDGER_REPO = "perpetua-labs/state"
 LEDGER_PATH = ".credo/process/state.json"  # "lock": null when free (state README)
+LEDGER_LEASE_TOLERANCE = datetime.timedelta(minutes=2)  # LEASE_TOLERANCE in state tools/ledger.py
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -809,13 +807,58 @@ def edited_go(issues):
     return sorted(found, reverse=True)
 
 
-def ledger_lock(api):
-    """The lock of the run ledger in perpetua-labs/state: None when free. Read with the
-    library token (Contents read on state, the same right as the STOP check)."""
+def read_ledger(api):
+    """state.json of perpetua-labs/state, the run ledger. Read with the library token
+    (Contents read on state, the same right as the STOP check)."""
     data = json.loads(api.file_text(LEDGER_REPO, LEDGER_PATH))
     if not isinstance(data, dict) or "lock" not in data:
         raise ValueError("ledger without lock field")
-    return data["lock"]
+    return data
+
+
+def lock_held(lock, now):
+    """True while the ledger lock (field `lock`, null when free) is held: its lease plus the
+    tolerance of ledger.py has not run out. A stale lock counts as free, because acquire takes
+    it over (A8-9). A lock without a usable lease_until is malformed (fail closed)."""
+    if lock is None:
+        return False
+    lease = lock.get("lease_until") if isinstance(lock, dict) else None
+    if not isinstance(lease, str):
+        raise ValueError("ledger lock without lease_until")
+    return now < _utc(lease) + LEDGER_LEASE_TOLERANCE
+
+
+def newest_run_time(ledger):
+    """Start of the newest run in the ledger (`time` of its run entry, set at acquire), None
+    without runs. Every run entry must carry a valid time."""
+    runs = ledger.get("runs")
+    if not isinstance(runs, list):
+        raise ValueError("ledger without runs list")
+    times = []
+    for run in runs:
+        text = run.get("time") if isinstance(run, dict) else None
+        if not isinstance(text, str):
+            raise ValueError("ledger run without time")
+        _utc(text)  # format check, ValueError when malformed
+        times.append(text)
+    return max(times, key=_utc) if times else None
+
+
+def last_wake_time(wake_api):
+    """last_wake of state/last-wake.json in dot-wake (written by wake.yml for each wake).
+    None while the file does not exist (404); other read errors and a malformed file raise."""
+    try:
+        text = wake_api.file_text(WAKE_REPO, WAKE_STATE_PATH)
+    except ApiError as exc:
+        if exc.status == 404:
+            return None
+        raise
+    data = json.loads(text)
+    last = data.get("last_wake") if isinstance(data, dict) else None
+    if not isinstance(last, str):
+        raise ValueError("last-wake file without last_wake")
+    _utc(last)  # format check
+    return last
 
 
 def wake_step(api, wake_api, issues, dry_run, out, now=None):
@@ -827,27 +870,38 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
     if not go_edits:
         out("wake: no open go issue")
         return False
-    newest = wake_api.newest_comment_time(WAKE_PR)  # None: no comment on PR #1 yet
-    # candidates: every go issue changed after the newest comment, newest change first
-    candidates = [(when, number) for when, number in go_edits
-                  if newest is None or when > newest]
+    newest_pr = wake_api.newest_comment_time(WAKE_PR)  # None: no comment on PR #1 yet
+    if newest_pr is not None and _utc(newest_pr) > _utc(now) - WAKE_DEBOUNCE:
+        out("wake: PR #%d had a comment in the last 5 min, next run" % WAKE_PR)
+        return False
+    ledger = read_ledger(api)
+    marks = [mark for mark in (last_wake_time(wake_api), newest_pr, newest_run_time(ledger))
+             if mark]
+    if not marks:
+        out("wake: warning: no reference time (last wake, PR #1 comment, ledger run), "
+            "no edit wake")
+        return False
+    reference = max(marks, key=_utc)
+    # candidates: go issues updated after the reference, newest first. updated_at also moves
+    # on comments; the actor read below decides on body edits and label changes only.
+    candidates = [(when, number) for when, number in go_edits if _utc(when) > _utc(reference)]
     if not candidates:
         out("wake: no go issue changed since the last wake")
         return False
-    if newest is not None and _utc(newest) > _utc(now) - WAKE_DEBOUNCE:
-        out("wake: go issue changed, PR #%d had a comment in the last 5 min, next run"
-            % WAKE_PR)
-        return False
-    if ledger_lock(api) is not None:
+    if lock_held(ledger["lock"], _utc(now)):
         out("wake: ledger lock held, no wake")
         return False
+    dot_only = False
     for _, number in candidates:  # one actor read per candidate, until one is decisive
-        changed_by = api.last_change(number)
+        when, changed_by = api.last_change(number)
+        if when is None or _utc(when) <= _utc(reference):  # only a comment, close or title
+            continue
         if changed_by is None:  # unknown actor: never wake on a guess
             out("wake: go issue #%d, actor of the last change unknown, no wake" % number)
             return False
         if changed_by.lower() == DOT_LOGIN:
             out("wake: go issue #%d, last change by the dot's account" % number)
+            dot_only = True
             continue
         out("wake: go issue #%d changed by another account since the last wake" % number)
         if dry_run:
@@ -856,7 +910,10 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None):
             wake_api.comment(WAKE_PR, WAKE_BODY)
             out("wake: comment posted on PR #%d" % WAKE_PR)
         return True
-    out("wake: every change since the last wake was made by the dot's account, no wake")
+    if dot_only:
+        out("wake: every change since the last wake was made by the dot's account, no wake")
+    else:
+        out("wake: no body edit or label change since the last wake, no wake")
     return False
 
 
