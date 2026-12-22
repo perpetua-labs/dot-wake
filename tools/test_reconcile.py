@@ -68,19 +68,40 @@ class EditWakeStore:
         self.edit_file = edit_file  # the text, an exception to raise, or None (404)
         self.pass_file = pass_file  # state/reconcile-pass.json, the same forms
         self.fail_put = fail_put  # exception raised by put_file
+        self.fail_branch = None  # exception raised by ensure_branch
+        self.branches = {"main", reconcile.PASS_BRANCH}  # branches of dot-wake
+        self.created = []  # (branch, base) made by ensure_branch
         self.puts = []
+        self.put_branches = []  # the branch of every put, in order
 
-    def file_entry(self, repo, path):
-        self.calls.append(("entry", repo, path))
+    def file_entry(self, repo, path, ref="main"):
+        self.calls.append(("entry", repo, path, ref))
+        if ref not in self.branches:
+            raise reconcile.ApiError("HTTP 404 on GET contents", 404)
         if path == reconcile.PASS_PATH:
-            return wake_file_text(self.pass_file), ("sha-p" if self.pass_file else None)
+            # the record lives on the pass branch only
+            text = self.pass_file if ref == reconcile.PASS_BRANCH else None
+            return wake_file_text(text), ("sha-p" if text else None)
         return wake_file_text(self.edit_file), ("sha-1" if self.edit_file else None)
 
-    def put_file(self, repo, path, text, message, sha=None):
-        self.calls.append(("put", repo, path))
+    def ensure_branch(self, repo, branch, base="main"):
+        self.calls.append(("branch", repo, branch, base))
+        if self.fail_branch is not None:
+            raise self.fail_branch
+        if branch in self.branches:
+            return False
+        self.branches.add(branch)
+        self.created.append((branch, base))
+        return True
+
+    def put_file(self, repo, path, text, message, sha=None, branch="main"):
+        self.calls.append(("put", repo, path, branch))
         if self.fail_put is not None:
             raise self.fail_put
+        if branch not in self.branches:
+            raise reconcile.ApiError("HTTP 404 on PUT contents", 404)
         self.puts.append((repo, path, json.loads(text), message, sha))
+        self.put_branches.append(branch)
         if path == reconcile.PASS_PATH:
             self.pass_file = text
         else:
@@ -1601,6 +1622,8 @@ class EditWakeTests(unittest.TestCase):
         self.assertEqual([p[:2] for p in api.puts], [
             (reconcile.WAKE_REPO, reconcile.EDIT_WAKE_PATH),
             (reconcile.WAKE_REPO, reconcile.PASS_PATH)])
+        # the edit wake file stays on main, the pass record goes to its own branch
+        self.assertEqual(api.put_branches, ["main", reconcile.PASS_BRANCH])
 
     # 13-audit-9 N1: the reconciler records its own edit wake as a fourth reference mark
 
@@ -2588,8 +2611,8 @@ class BacklogExemptTests(unittest.TestCase):
 
 
 class PassRecordTests(unittest.TestCase):
-    """Item 13 phase 3: state/reconcile-pass.json after a pass that got through the repository
-    loop (start time, keys of the repositories scanned without error, blob of this file)."""
+    """Item 13 phase 3: state/reconcile-pass.json on the branch reconcile-pass of dot-wake after
+    a full pass without any error (start and end time, blob of this file; no repository list)."""
 
     START = datetime.datetime(2026, 12, 22, 6, 0, 0, tzinfo=datetime.timezone.utc)
 
@@ -2604,7 +2627,7 @@ class PassRecordTests(unittest.TestCase):
 
     @staticmethod
     def key(name):
-        return hashlib.sha256(name.lower().encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(name.lower().encode("utf-8")).hexdigest()
 
     @staticmethod
     def own_blob():
@@ -2620,6 +2643,12 @@ class PassRecordTests(unittest.TestCase):
         code, lines, _ = org_main(entries, apis, argv=argv, wake=wake, clock=self.clock(log))
         return code, lines, wake
 
+    def assert_not_written(self, wake, lines):
+        self.assertEqual(self.passes(wake), [])
+        self.assertFalse([c for c in wake.calls if c[0] in ("put", "branch")
+                          and reconcile.PASS_BRANCH in c])
+        self.assertFalse([line for line in lines if line.startswith("pass: recorded")])
+
     def test_record_contents(self):
         apis = {"Repo-A": FakeApi([AGENT_CLARIFY(3)]), HIDDEN: FakeApi([issue(5, ["go"])])}
         code, lines, wake = self.run_org(
@@ -2628,15 +2657,50 @@ class PassRecordTests(unittest.TestCase):
         [(repo, path, data, message, sha)] = self.passes(wake)
         self.assertEqual((repo, path, sha), (reconcile.WAKE_REPO, "state/reconcile-pass.json", None))
         self.assertEqual(data, {
-            "version": 1,
+            "version": 2,
             "started_at": "2026-12-22T05:59:00Z",  # the start minus the 60 s clock margin
             "finished_at": "2026-12-22T06:00:42Z",
-            "repos": sorted([self.key("repo-a"), self.key(HIDDEN)]),
             "rules_blob": self.own_blob()})
         self.assertEqual(data["rules_blob"], reconcile.own_blob_sha())
         self.assertEqual(message, "reconcile pass 2026-12-22T06:00:42Z")
-        self.assertIn("pass: recorded in state/reconcile-pass.json (2 repositories)", lines)
+        self.assertIn("pass: recorded in state/reconcile-pass.json on branch reconcile-pass",
+                      lines)
         self.assertTrue(lines[-1].startswith("summary: "))
+
+    def test_record_goes_to_the_pass_branch_never_main(self):
+        _, _, wake = self.run_org([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])})
+        self.assertEqual(reconcile.PASS_BRANCH, "reconcile-pass")
+        self.assertEqual(wake.put_branches, [reconcile.PASS_BRANCH])
+        self.assertIn(("entry", reconcile.WAKE_REPO, reconcile.PASS_PATH, reconcile.PASS_BRANCH),
+                      wake.calls)
+        self.assertFalse([c for c in wake.calls if c[0] == "entry"
+                          and c[2] == reconcile.PASS_PATH and c[3] != reconcile.PASS_BRANCH])
+
+    def test_missing_branch_is_created_from_main_on_first_use(self):
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        wake.branches = {"main"}
+        code, lines, _ = self.run_org([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])},
+                                      wake=wake)
+        self.assertEqual(code, 0)
+        self.assertEqual(wake.created, [(reconcile.PASS_BRANCH, "main")])
+        self.assertEqual(wake.put_branches, [reconcile.PASS_BRANCH])
+        self.assertEqual(self.passes(wake)[0][4], None)
+        self.assertIn("pass: branch reconcile-pass created from main", lines)
+
+    def test_existing_branch_is_not_created_again(self):
+        _, _, wake = self.run_org([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])})
+        self.assertEqual(wake.created, [])
+
+    def test_failed_branch_creation_turns_the_run_red_and_writes_nothing(self):
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        wake.branches = {"main"}
+        wake.fail_branch = reconcile.ApiError("HTTP 422 on POST x", 422)
+        code, lines, _ = self.run_org([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])},
+                                      wake=wake)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.passes(wake), [])
+        self.assertIn("pass: error: record not written (HTTP 422 on POST x)", lines)
+        self.assertIn("errors=1", lines[-1])
 
     def test_rules_blob_equals_git(self):
         try:
@@ -2660,32 +2724,60 @@ class PassRecordTests(unittest.TestCase):
     def test_existing_record_is_replaced_with_its_sha(self):
         wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),),
                        edit_file=None)
-        wake.pass_file = json.dumps({"version": 1})
+        wake.pass_file = json.dumps({"version": 2})
         self.run_org([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])}, wake=wake)
         self.assertEqual(self.passes(wake)[0][4], "sha-p")
 
-    def test_repo_with_an_error_is_not_listed(self):
-        unreadable = UnreadableRepo(reconcile.ApiError("HTTP 500 on GET x", 500))
-        # a failed label write on one issue
-        failing = FakeApi([issue(4, ["go"], text="x")], fail_remove=[4])
-        ok = FakeApi([AGENT_CLARIFY(3)])
-        code, lines, wake = self.run_org(
-            [repo_entry("repo-a", 1), repo_entry("repo-b", 2), repo_entry(HIDDEN, 3, private=True)],
-            {"repo-a": ok, "repo-b": failing, HIDDEN: unreadable})
-        self.assertEqual(code, 1)
-        self.assertEqual(self.passes(wake)[0][2]["repos"], [self.key("repo-a")])
+    # all or nothing: any read or write error of the pass keeps the old record
 
-    def test_repo_with_a_failed_wake_read_is_not_listed(self):
+    def test_unreadable_repo_writes_no_record(self):
+        old = json.dumps({"version": 2, "started_at": "x"})
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        wake.pass_file = old
+        unreadable = UnreadableRepo(reconcile.ApiError("HTTP 500 on GET x", 500))
+        code, lines, _ = self.run_org(
+            [repo_entry("repo-a", 1), repo_entry(HIDDEN, 3, private=True)],
+            {"repo-a": FakeApi([AGENT_CLARIFY(3)]), HIDDEN: unreadable}, wake=wake)
+        self.assertEqual(code, 1)
+        self.assert_not_written(wake, lines)
+        self.assertEqual(wake.pass_file, old)
+        self.assertIn("pass: not recorded (1 error in this pass), the old record stays", lines)
+
+    def test_failed_label_write_writes_no_record(self):
+        failing = FakeApi([issue(4, ["go"], text="x")], fail_remove=[4])
+        code, lines, wake = self.run_org(
+            [repo_entry("repo-a", 1), repo_entry("repo-b", 2)],
+            {"repo-a": FakeApi([AGENT_CLARIFY(3)]), "repo-b": failing})
+        self.assertEqual(code, 1)
+        self.assert_not_written(wake, lines)
+
+    def test_failed_wake_read_writes_no_record(self):
         reader = OrgReader([repo_entry("repo-a", 1), repo_entry("repo-b", 2)],
                            ledger={"lock": None, "runs": [{"time": "2026-12-21T11:00:00Z"}]})
         bad = FakeApi([go_issue(5, "2026-12-22T05:58:00Z")],
                       last={5: reconcile.ApiError("HTTP 502 on POST graphql", 502)})
         good = FakeApi([go_issue(6, "2026-12-21T10:00:00Z")])
         wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
-        code, _, _ = org_main(None, {"repo-a": good, "repo-b": bad}, reader=reader, wake=wake,
-                              clock=self.clock())
+        code, lines, _ = org_main(None, {"repo-a": good, "repo-b": bad}, reader=reader,
+                                  wake=wake, clock=self.clock())
         self.assertEqual(code, 1)
-        self.assertEqual(self.passes(wake)[0][2]["repos"], [self.key("repo-a")])
+        self.assert_not_written(wake, lines)
+
+    def test_org_list_entry_error_writes_no_record(self):
+        # an entry without a usable name may be an issue repository that was not scanned
+        code, lines, wake = self.run_org([repo_entry("repo-a", 1), {"name": None}],
+                                         {"repo-a": FakeApi([])})
+        self.assertEqual(code, 1)
+        self.assert_not_written(wake, lines)
+
+    def test_partial_pass_writes_no_record(self):
+        # --repo or another org: not every issue repository of the org was scanned
+        for argv in (["--repo", "repo-a"], ["--org", "other-org"]):
+            code, lines, wake = self.run_org(
+                [repo_entry("repo-a", 1), repo_entry("repo-b", 2)],
+                {"repo-a": FakeApi([]), "repo-b": FakeApi([])}, argv=argv)
+            self.assertEqual(code, 0, argv)
+            self.assert_not_written(wake, lines)
 
     def test_dry_run_writes_no_record(self):
         code, lines, wake = self.run_org([repo_entry("repo-a", 1)],
@@ -2693,14 +2785,15 @@ class PassRecordTests(unittest.TestCase):
                                          argv=["--dry-run"])
         self.assertEqual(code, 0)
         self.assertEqual(wake.puts, [])
-        self.assertNotIn(("entry", reconcile.WAKE_REPO, reconcile.PASS_PATH), wake.calls)
+        self.assertFalse([c for c in wake.calls if c[0] == "branch"
+                          or (c[0] == "entry" and c[2] == reconcile.PASS_PATH)])
         self.assertFalse([line for line in lines if line.startswith("pass:")])
 
     def test_no_org_list_writes_no_record(self):
         wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
         reader = OrgReader(reconcile.ApiError("HTTP 502 on GET orgs", 502))
         code, _, _ = org_main(None, {}, reader=reader, wake=wake, clock=self.clock())
-        self.assertEqual((code, wake.puts), (1, []))
+        self.assertEqual((code, wake.puts, wake.created), (1, [], []))
 
     def test_stop_writes_no_record(self):
         for stopped in reconcile.STOP_REPOS:
@@ -2710,7 +2803,7 @@ class PassRecordTests(unittest.TestCase):
             wake = Stopped((comment("bot", "2026-12-20T08:00:00Z"),))
             code, _, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])}, wake=wake,
                                   clock=self.clock())
-            self.assertEqual((code, wake.puts), (0, []), stopped)
+            self.assertEqual((code, wake.puts, wake.created), (0, [], []), stopped)
 
     def test_failed_record_write_turns_the_run_red(self):
         wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),),
@@ -2720,16 +2813,18 @@ class PassRecordTests(unittest.TestCase):
         self.assertIn("pass: error: record not written (HTTP 409 on PUT x)", lines)
         self.assertIn("errors=1", lines[-1])
 
-    def test_record_holds_no_name_title_or_body(self):
+    def test_record_holds_no_name_hash_title_or_body(self):
         apis = {"repo-a": FakeApi([issue(3, ["go"], text=body(), title="TITLE-SECRET")]),
                 HIDDEN: FakeApi([issue(5, ["clarify"])])}
         _, lines, wake = self.run_org(
             [repo_entry("repo-a", 1), repo_entry(HIDDEN, 77, private=True)], apis)
-        text = json.dumps(self.passes(wake)[0][2])
+        [(_, _, data, message, _)] = self.passes(wake)
+        text = json.dumps(data) + message
         for word in (HIDDEN, "repo-a", "repo-77", "TITLE", "secret", OWNER):
             self.assertNotIn(word, text)
-        self.assertEqual(set(self.passes(wake)[0][2]), {"version", "started_at", "finished_at",
-                                                         "repos", "rules_blob"})
+        for name in (HIDDEN, "repo-a"):  # no hash of a name, in any length
+            self.assertNotIn(self.key(name)[:8], text)
+        self.assertEqual(set(data), {"version", "started_at", "finished_at", "rules_blob"})
         self.assertNotIn(HIDDEN, "\n".join(lines))
 
     def test_run_alone_writes_nothing(self):
@@ -2737,6 +2832,97 @@ class PassRecordTests(unittest.TestCase):
         wake = WakeApi(())
         reconcile.run(FakeApi([]), out=lambda s: None, wake_api=wake, now=NOW)
         self.assertEqual(self.passes(wake), [])
+
+
+class PassBranchApiTests(unittest.TestCase):
+    """The contents API calls of the pass record: reads at a ref, writes to a branch, and the
+    branch made from main on first use (HttpApi and GhApi with their request fakes)."""
+
+    SHA = "a" * 40
+
+    def http(self, answers):
+        api = reconcile.HttpApi("o/dot-wake", "t")
+        calls = []
+
+        def fake_call(method, path, payload=None):
+            calls.append((method, path, payload))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer, ""
+        api._call = fake_call
+        return api, calls
+
+    def gh(self, answers):
+        api = reconcile.GhApi("o/dot-wake")
+        calls = []
+
+        def fake_gh(args, payload=None, lines=False):
+            calls.append((args, payload))
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+        api._gh = fake_gh
+        return api, calls
+
+    def test_put_file_names_the_branch(self):
+        api, calls = self.http([None, None])
+        api.put_file("o/dot-wake", "state/x.json", "{}\n", "m", "s1", branch="reconcile-pass")
+        api.put_file("o/dot-wake", "state/y.json", "{}\n", "m")
+        self.assertEqual(calls[0][2]["branch"], "reconcile-pass")
+        self.assertEqual(calls[0][2]["sha"], "s1")
+        self.assertEqual(calls[1][2]["branch"], "main")
+        gh, gcalls = self.gh([None])
+        gh.put_file("o/dot-wake", "state/x.json", "{}\n", "m", branch="reconcile-pass")
+        self.assertEqual(gcalls[0][1]["branch"], "reconcile-pass")
+
+    def test_file_entry_reads_at_the_ref(self):
+        content = {"encoding": "base64", "content": base64.b64encode(b"{}\n").decode(),
+                   "sha": "s2"}
+        api, calls = self.http([content, content])
+        self.assertEqual(api.file_entry("o/dot-wake", "state/x.json", ref="reconcile-pass"),
+                         ("{}\n", "s2"))
+        api.file_entry("o/dot-wake", "state/x.json")
+        self.assertEqual([c[1] for c in calls],
+                         ["repos/o/dot-wake/contents/state/x.json?ref=reconcile-pass",
+                          "repos/o/dot-wake/contents/state/x.json?ref=main"])
+        gh, gcalls = self.gh([content])
+        gh.file_entry("o/dot-wake", "state/x.json", ref="reconcile-pass")
+        self.assertEqual(gcalls[0][0], ["repos/o/dot-wake/contents/state/x.json?ref=reconcile-pass"])
+
+    def test_ensure_branch_existing_makes_nothing(self):
+        for make in (self.http, self.gh):
+            api, calls = make([{"ref": "refs/heads/reconcile-pass", "object": {"sha": self.SHA}}])
+            self.assertFalse(api.ensure_branch("o/dot-wake", "reconcile-pass"))
+            self.assertEqual(len(calls), 1)
+
+    def test_ensure_branch_missing_is_made_from_main(self):
+        missing = reconcile.ApiError("HTTP 404 on GET x", 404)
+        main_ref = {"ref": "refs/heads/main", "object": {"sha": self.SHA}}
+        api, calls = self.http([missing, main_ref, {"ref": "refs/heads/reconcile-pass"}])
+        self.assertTrue(api.ensure_branch("o/dot-wake", "reconcile-pass"))
+        self.assertEqual(calls, [
+            ("GET", "repos/o/dot-wake/git/ref/heads/reconcile-pass", None),
+            ("GET", "repos/o/dot-wake/git/ref/heads/main", None),
+            ("POST", "repos/o/dot-wake/git/refs",
+             {"ref": "refs/heads/reconcile-pass", "sha": self.SHA})])
+        gh, gcalls = self.gh([missing, main_ref, {"ref": "refs/heads/reconcile-pass"}])
+        self.assertTrue(gh.ensure_branch("o/dot-wake", "reconcile-pass"))
+        self.assertEqual(gcalls[2], (["-X", "POST", "--input", "-", "repos/o/dot-wake/git/refs"],
+                                     {"ref": "refs/heads/reconcile-pass", "sha": self.SHA}))
+
+    def test_ensure_branch_other_error_or_bad_main_raises(self):
+        api, calls = self.http([reconcile.ApiError("HTTP 500 on GET x", 500)])
+        with self.assertRaises(reconcile.ApiError):
+            api.ensure_branch("o/dot-wake", "reconcile-pass")
+        self.assertEqual(len(calls), 1)
+        missing = reconcile.ApiError("HTTP 404 on GET x", 404)
+        for main_ref in ({"object": {"sha": "short"}}, {"object": None}, []):
+            api, calls = self.http([missing, main_ref])
+            with self.assertRaises(reconcile.ApiError):
+                api.ensure_branch("o/dot-wake", "reconcile-pass")
+            self.assertEqual(len(calls), 2)  # nothing created
 
 
 if __name__ == "__main__":
