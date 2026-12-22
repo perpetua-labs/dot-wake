@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Owner role in the fixtures: a placeholder login. reconcile reads OWNER_LOGINS at
@@ -1615,7 +1616,8 @@ class EditWakeTests(unittest.TestCase):
             # main() uses the wall clock: a comment long before it keeps the debounce out
             pr, fail = [comment("bot", "2026-12-20T08:00:00Z")], False
         api = Both([go_issue(5, "2026-12-21T11:59:00Z")])
-        code = reconcile.main([], out=lambda s: None, make_api=one_repo(api))
+        code = reconcile.main([], out=lambda s: None, make_api=one_repo(api),
+                              environ=dict(RUNNER))
         self.assertEqual(code, 0)
         self.assertIn(("comment", 1, "wake"), api.calls)
         # the edit wake file, then the pass record at the end of the pass (item 13 phase 3)
@@ -2074,8 +2076,15 @@ class CountingApi(FakeApi):
         return self.issues
 
 
-def org_main(entries, apis, argv=(), reader=None, wake=None, clock=None):
-    """Run main() over an org listing; apis: repo name -> api. Returns (code, lines, made)."""
+RUNNER = {"GITHUB_ACTIONS": "true"}  # a GitHub Actions runner (pass record allowed)
+WAKE_WRITES = object()  # org_main: the dot-wake api writes the pass record (workflow token)
+
+
+def org_main(entries, apis, argv=(), reader=None, wake=None, clock=None, environ=RUNNER,
+             pass_api=WAKE_WRITES):
+    """Run main() over an org listing; apis: repo name -> api. Returns (code, lines, made).
+    environ: the environment main() sees (default a runner); pass_api: the api of the pass
+    record write (None: no workflow token)."""
     reader = reader or OrgReader(entries)
     wake = wake or WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
     made = []
@@ -2084,8 +2093,10 @@ def org_main(entries, apis, argv=(), reader=None, wake=None, clock=None):
         made.append((full, log_name))
         return apis[full.split("/", 1)[1]]
     lines = []
+    writer = wake if pass_api is WAKE_WRITES else pass_api
     code = reconcile.main(list(argv), out=lines.append,
-                          make_api=lambda: (reader, wake, repo_api), clock=clock)
+                          make_api=lambda: (reader, wake, repo_api, writer), clock=clock,
+                          environ=dict(environ))
     return code, lines, made
 
 
@@ -2710,16 +2721,152 @@ class PassRecordTests(unittest.TestCase):
             self.skipTest("git not available")
         self.assertEqual(reconcile.own_blob_sha(), out)
 
-    def test_started_at_is_taken_before_the_first_issue_list_read(self):
+    def test_started_at_is_taken_before_the_org_list_read(self):
+        # review #68 m1: the start comes before discover(), not only before the issue lists
         log = []
 
         class Logged(FakeApi):
             def open_issues(self):
                 log.append("list")
                 return super().open_issues()
-        _, _, wake = self.run_org([repo_entry("repo-a", 1)], {"repo-a": Logged([])}, log=log)
-        self.assertEqual(log[:2], ["clock", "list"])
+
+        class LoggedOrg(OrgReader):
+            def org_repos(self, org):
+                log.append("org")
+                return super().org_repos(org)
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        org_main(None, {"repo-a": Logged([])}, reader=LoggedOrg([repo_entry("repo-a", 1)]),
+                 wake=wake, clock=self.clock(log))
+        self.assertEqual(log[:3], ["clock", "org", "list"])
         self.assertEqual(self.passes(wake)[0][2]["started_at"], "2026-12-22T05:59:00Z")
+
+    # review #68 M1: only a GitHub Actions runner writes the record (a local clock is untrusted)
+
+    def test_local_run_writes_no_record(self):
+        # the repro: a local clock 120 s ahead of GitHub's would date a change at 06:00:30Z
+        # (after the true start 06:00:00Z) as before started_at 06:01:00Z
+        ahead = self.START + datetime.timedelta(seconds=120)
+        for environ in ({}, {"GITHUB_ACTIONS": ""}, {"GITHUB_ACTIONS": "false"},
+                        {"GITHUB_ACTIONS": "1"}, {"GITHUB_ACTIONS": "TRUE"},
+                        {"GITHUB_ACTIONS": " true"}, {"CI": "true"}):
+            times = iter([ahead, ahead + datetime.timedelta(seconds=42)])
+            wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+            code, lines, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])},
+                                      wake=wake, clock=lambda: next(times), environ=environ)
+            self.assertEqual(code, 0, environ)
+            self.assert_not_written(wake, lines)
+            self.assertIn("pass: not recorded (not a GitHub Actions run, only a runner clock is "
+                          "trusted), the old record stays", lines, environ)
+
+    def test_runner_run_writes_the_record(self):
+        code, lines, wake = self.run_org([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])})
+        self.assertEqual(code, 0)
+        self.assertEqual(len(self.passes(wake)), 1)
+        self.assertFalse([line for line in lines if line.startswith("pass: not recorded")])
+
+    def test_local_dry_run_logs_no_pass_line(self):
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        code, lines, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])},
+                                  argv=["--dry-run"], wake=wake, clock=self.clock(), environ={})
+        self.assertEqual((code, wake.puts), (0, []))
+        self.assertFalse([line for line in lines if line.startswith("pass:")])
+
+    # review #68 m5: the record is written with the workflow token (DOT_WAKE_TOKEN) only
+
+    def test_no_workflow_token_writes_no_record(self):
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        code, lines, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])},
+                                  wake=wake, clock=self.clock(), pass_api=None)
+        self.assertEqual(code, 0)
+        self.assert_not_written(wake, lines)
+        self.assertIn("pass: not recorded (no workflow token DOT_WAKE_TOKEN, the record is "
+                      "written with it only), the old record stays", lines)
+
+    def test_record_is_written_through_the_pass_api(self):
+        writer = WakeApi(())
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        org_main([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])}, wake=wake,
+                 clock=self.clock(), pass_api=writer)
+        self.assertEqual(self.passes(wake), [])
+        self.assertEqual(len(self.passes(writer)), 1)
+
+    def env_main(self, environ):
+        """main() on the token transport with HttpApi, discover and run faked; returns the
+        HttpApi objects made, the run() kwargs and the log."""
+        made, seen, lines = [], {}, []
+
+        class Http:
+            def __init__(self, repo, token, log_name=None):
+                self.repo, self.token = repo, token
+                made.append(self)
+
+            def root_names(self, repo):
+                return ["README.md"]
+
+        def fake_run(api, **kw):
+            seen.update(kw)
+            return 0, 0
+        with mock.patch.object(reconcile, "HttpApi", Http), \
+                mock.patch.object(reconcile, "discover", lambda *a: (["t"], 0)), \
+                mock.patch.object(reconcile, "run", fake_run):
+            code = reconcile.main([], out=lines.append, clock=self.clock(),
+                                  environ=dict(environ))
+        self.assertEqual(code, 0)
+        return made, seen, lines
+
+    def test_env_transport_writes_with_dot_wake_token_only(self):
+        made, seen, _ = self.env_main({"GITHUB_ACTIONS": "true", "LIBRARY_TOKEN": "lib",
+                                       "DOT_WAKE_TOKEN": "wf"})
+        self.assertTrue(seen["write_pass"])
+        self.assertEqual((seen["pass_api"].repo, seen["pass_api"].token),
+                         (reconcile.WAKE_REPO, "wf"))
+
+    def test_env_transport_without_dot_wake_token_has_no_library_fallback(self):
+        made, seen, lines = self.env_main({"GITHUB_ACTIONS": "true", "LIBRARY_TOKEN": "lib"})
+        self.assertFalse(seen["write_pass"])
+        self.assertIsNone(seen["pass_api"])
+        self.assertIn("pass: not recorded (no workflow token DOT_WAKE_TOKEN, the record is "
+                      "written with it only), the old record stays", lines)
+        # the reads of dot-wake still fall back to LIBRARY_TOKEN, as before
+        self.assertEqual(seen["wake_api"].token, "lib")
+
+    # review #68 m3: STOP is checked again right before the record write
+
+    def test_stop_set_during_the_pass_writes_no_record(self):
+        for stopped in reconcile.STOP_REPOS:
+            class LateStop(WakeApi):
+                reads = 0
+
+                def root_names(self, repo, stopped=stopped):
+                    LateStop.reads += 1
+                    # the first check (one read per repo) sees no STOP, the second does
+                    return ["STOP"] if LateStop.reads > 2 and repo == stopped else ["README.md"]
+            wake = LateStop((comment("bot", "2026-12-20T08:00:00Z"),))
+            code, lines, _ = org_main([repo_entry("repo-a", 1)],
+                                      {"repo-a": FakeApi([AGENT_CLARIFY(3)])},
+                                      wake=wake, clock=self.clock())
+            self.assertEqual(code, 0, stopped)
+            self.assert_not_written(wake, lines)
+            self.assertIn("stopped: STOP file present in %s, no pass record written" % stopped,
+                          lines)
+
+    def test_unverifiable_stop_before_the_write_turns_the_run_red(self):
+        class LateFail(WakeApi):
+            reads = 0
+
+            def root_names(self, repo):
+                LateFail.reads += 1
+                if LateFail.reads > 2:
+                    raise reconcile.ApiError("HTTP 502 on GET x", 502)
+                return ["README.md"]
+        wake = LateFail((comment("bot", "2026-12-20T08:00:00Z"),))
+        code, lines, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])},
+                                  wake=wake, clock=self.clock())
+        self.assertEqual(code, 1)
+        self.assert_not_written(wake, lines)
+        self.assertIn("error: cannot verify STOP in perpetua-labs/dot-wake (HTTP 502 on GET x), "
+                      "no pass record written", lines)
+        self.assertIn("errors=1", lines[-1])
 
     def test_existing_record_is_replaced_with_its_sha(self):
         wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),),

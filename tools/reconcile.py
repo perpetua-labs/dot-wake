@@ -19,9 +19,11 @@ and the start of the newest ledger run. The ledger lock in perpetua-labs/state m
 held, and the change must come from another account than the dot's. Unknown actor: no wake.
 
 At the end of a full pass over every issue repository of the org without any error (not in a
-dry run) it writes state/reconcile-pass.json on the branch reconcile-pass of dot-wake
-(PASS_PATH, PASS_BRANCH): the start and end time of the pass and the blob SHA of this file
-(record_pass; item 13 phase 3, the Dot's money and publication approval).
+dry run, only on a GitHub Actions runner and only with the workflow token DOT_WAKE_TOKEN) it
+writes state/reconcile-pass.json on the branch reconcile-pass of dot-wake (PASS_PATH,
+PASS_BRANCH): the start and end time of the pass and the blob SHA of this file (record_pass;
+item 13 phase 3, the Dot's money and publication approval). STOP is checked again right before
+that write.
 
 Before any write it checks STOP on main of perpetua-labs/dot-wake and
 perpetua-labs/state; when either has STOP or cannot be read, it does nothing
@@ -853,8 +855,9 @@ STOP_REPOS = ("perpetua-labs/dot-wake", "perpetua-labs/state")
 ERRORS = (ApiError, ValueError, OSError, http.client.HTTPException)
 
 
-def stop_check(sources, out=print):
-    """sources: [(repo, api)]. Returns "ok", "stop" or "unverified".
+def stop_check(sources, out=print, after="nothing reconciled"):
+    """sources: [(repo, api)]. Returns "ok", "stop" or "unverified". after: the end of the
+    log line (what is not done).
 
     The root listing proves Contents read access, so a missing STOP is never
     confused with a missing permission (a private repo answers 404 for both).
@@ -865,10 +868,10 @@ def stop_check(sources, out=print):
         try:
             names = api.root_names(repo)
         except ERRORS as exc:
-            out("error: cannot verify STOP in %s (%s), nothing reconciled" % (repo, exc))
+            out("error: cannot verify STOP in %s (%s), %s" % (repo, exc, after))
             return "unverified"
         if "STOP" in names:
-            out("stopped: STOP file present in %s, nothing reconciled" % repo)
+            out("stopped: STOP file present in %s, %s" % (repo, after))
             return "stop"
     return "ok"
 
@@ -1255,6 +1258,20 @@ PASS_VERSION = 2
 # started_at is the runner clock at the start of the pass minus this margin, so a runner clock
 # ahead of GitHub's cannot date a change after the start as before it
 PASS_CLOCK_MARGIN = datetime.timedelta(seconds=60)
+# Only a GitHub Actions runner writes the record: GitHub keeps its clock in sync. A local clock
+# can run any amount ahead, which would date a change after the start as before it.
+PASS_RUNNER_VALUE = "true"
+
+
+def pass_blocker(environ, pass_api):
+    """Why a full pass may not write the record, or None. Only a run with GITHUB_ACTIONS
+    exactly "true" (a runner) and the workflow token (pass_api: DOT_WAKE_TOKEN, never
+    LIBRARY_TOKEN, whose commits would start workflows) writes it."""
+    if environ.get("GITHUB_ACTIONS") != PASS_RUNNER_VALUE:
+        return "not a GitHub Actions run, only a runner clock is trusted"
+    if pass_api is None:
+        return "no workflow token DOT_WAKE_TOKEN, the record is written with it only"
+    return None
 
 
 def git_blob_sha(data):
@@ -1305,7 +1322,8 @@ def record_pass(wake_api, record, out):
 
 
 def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, reader=None,
-        prior_errors=0, record=None, clock=None, write_pass=False):
+        prior_errors=0, record=None, clock=None, write_pass=False, pass_api=None,
+        started=None, stop_sources=None):
     """Reconcile all open issues of every target, then the edit wake (when wake_api is
     given). Returns (violations, errors). targets: [Target] (item 21; default: api alone,
     keys `#<N>`); reader reads the ledger for the wake (default api). prior_errors: errors
@@ -1316,18 +1334,20 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
     as an error (red). An error on one issue is logged and counted; the other issues still
     run. The edit wake uses the targets that were read: a wake only adds work.
 
-    record: a dict that run() fills with the times of the pass record: started_at (taken
-    before the first issue list read, minus PASS_CLOCK_MARGIN) and finished_at. write_pass:
-    also write the pass record (main does, only for a full pass over every issue repository
-    of the org; never in a dry run, only with wake_api). All or nothing: the record is
-    written only when the pass had no error at all (prior_errors, list, issue and wake reads
-    and writes); else the old record stays. clock: a callable giving the current UTC datetime
+    record: a dict that run() fills with the times of the pass record: started_at (started,
+    which main takes before the org list read, else the clock before the first issue list
+    read, minus PASS_CLOCK_MARGIN) and finished_at. write_pass: also write the pass record
+    with pass_api (main does, only for a full pass over every issue repository of the org on
+    a runner with the workflow token; never in a dry run, never without pass_api). All or
+    nothing: the record is written only when the pass had no error at all (prior_errors,
+    list, issue and wake reads and writes) and stop_sources show no STOP right before the
+    write; else the old record stays. clock: a callable giving the current UTC datetime
     (tests).
     """
     clock = clock or _utc_now
     if write_pass and record is None:
         record = {}
-    started_at = (clock() - PASS_CLOCK_MARGIN).strftime(ISO)
+    started_at = ((started or clock()) - PASS_CLOCK_MARGIN).strftime(ISO)
     if targets is None:
         targets = [Target(api, "")]
     pairs = []
@@ -1365,21 +1385,32 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
     if record is not None:
         record["started_at"] = started_at
         record["finished_at"] = clock().strftime(ISO)
-        if write_pass and not dry_run and wake_api is not None:
+        if write_pass and not dry_run and pass_api is not None:
             if errors:
                 # all or nothing: any error of the pass keeps the old record (fail closed)
                 out("pass: not recorded (%d error%s in this pass), the old record stays"
                     % (errors, "" if errors == 1 else "s"))
-            elif not record_pass(wake_api, pass_record(started_at, record["finished_at"],
-                                                       own_blob_sha()), out):
-                errors += 1
+            else:
+                # STOP set during the pass: no record (a STOP read error is an error, red)
+                state = (stop_check(stop_sources, out, "no pass record written")
+                         if stop_sources else "ok")
+                if state == "unverified":
+                    errors += 1
+                elif state == "ok" and not record_pass(
+                        pass_api, pass_record(started_at, record["finished_at"],
+                                              own_blob_sha()), out):
+                    errors += 1
     out("summary: repos=%d unreadable=%d open=%d changed=%d violations=%d errors=%d%s" % (
         len(targets), unreadable, len(pairs), changed, violations, errors,
         " (dry-run)" if dry_run else ""))
     return violations, errors
 
 
-def main(argv=None, out=print, make_api=None, clock=None):
+def main(argv=None, out=print, make_api=None, clock=None, environ=None):
+    """environ: the environment (tests; default os.environ). make_api (tests): returns
+    (reader, dot-wake api, repo_api), or with a fourth item the api of the pass record write
+    (None: no workflow token); with three items the dot-wake api writes it."""
+    environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--org", default=ORG)
     parser.add_argument("--repo", action="append", default=[],
@@ -1388,17 +1419,20 @@ def main(argv=None, out=print, make_api=None, clock=None):
     parser.add_argument("--gh", action="store_true")
     args = parser.parse_args(argv)
     if make_api is not None:  # tests: (reader, dot-wake api, repo_api(full name, log name))
-        reader, wake_api, repo_api = make_api()
+        apis = make_api()
+        reader, wake_api, repo_api = apis[:3]
+        pass_api = apis[3] if len(apis) > 3 else wake_api
         sources = [(repo, wake_api) for repo in STOP_REPOS]
     elif args.gh:
         reader = GhApi(LEDGER_REPO)
         sources = [(repo, reader) for repo in STOP_REPOS]
         wake_api = GhApi(WAKE_REPO)
+        pass_api = None  # the gh login is no workflow token: no pass record
 
         def repo_api(full, shown):
             return GhApi(full, shown)
     else:
-        secret = os.environ.get("LIBRARY_TOKEN", "")
+        secret = environ.get("LIBRARY_TOKEN", "")
         if not secret:
             out("skip: LIBRARY_TOKEN secret not set "
                 "(see docs/owner-setup.md of the work system spec)")
@@ -1407,9 +1441,13 @@ def main(argv=None, out=print, make_api=None, clock=None):
         # (Contents read on state; without it: cannot verify STOP, do nothing).
         reader = HttpApi(LEDGER_REPO, secret)
         # dot-wake is read with the workflow token
-        own = HttpApi(STOP_REPOS[0], os.environ.get("DOT_WAKE_TOKEN") or secret)
+        workflow_token = environ.get("DOT_WAKE_TOKEN", "")
+        own = HttpApi(STOP_REPOS[0], workflow_token or secret)
         sources = [(STOP_REPOS[0], own), (STOP_REPOS[1], reader)]
         wake_api = own  # the wake comment on PR #1 needs the workflow token (write)
+        # the pass record only with the workflow token: a commit made with LIBRARY_TOKEN (a
+        # PAT) on the record branch would start workflows
+        pass_api = own if workflow_token else None
 
         def repo_api(full, shown):
             return HttpApi(full, secret, shown)
@@ -1417,6 +1455,8 @@ def main(argv=None, out=print, make_api=None, clock=None):
     if state != "ok":
         # STOP is wanted (green); cannot verify with a set token is a setup fault (red)
         return 1 if state == "unverified" else 0
+    clock = clock or _utc_now
+    started = clock()  # the start of the pass record: before the org list read
     try:
         targets, list_errors = discover(reader, args.org, args.repo, repo_api, out)
     except ERRORS as exc:  # no org list: nothing is reconciled (fail closed)
@@ -1428,10 +1468,14 @@ def main(argv=None, out=print, make_api=None, clock=None):
     # the pass record needs a pass over every issue repository of the org: none with --repo
     # or another org
     full = not args.repo and args.org.lower() == ORG.lower()
+    blocker = pass_blocker(environ, pass_api) if full else None
+    if blocker and not args.dry_run:
+        out("pass: not recorded (%s), the old record stays" % blocker)
     try:
         _, errors = run(None, dry_run=args.dry_run, out=out, wake_api=wake_api,
                         targets=targets, reader=reader, prior_errors=list_errors,
-                        clock=clock, write_pass=full)
+                        clock=clock, write_pass=full and blocker is None, pass_api=pass_api,
+                        started=started, stop_sources=sources)
     except ERRORS as exc:
         out("error: %s" % exc)
         return 1
