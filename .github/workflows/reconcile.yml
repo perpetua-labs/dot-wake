@@ -22,6 +22,11 @@
 # or by an unknown actor never wake), written with the workflow token. After the comment its
 # time is written to state/edit-wake.json on main of this repository (not in a dry run).
 #
+# Pass record: at the end of every pass that got through the repository loop (not in a dry run,
+# not under STOP) the reconciler writes state/reconcile-pass.json on main of this repository
+# with the workflow token: start and end time, hashed keys of the repositories scanned without
+# error, and the blob SHA of the reconcile.py that ran (README, Pass record).
+#
 # Trigger: the dot dispatches this workflow at the start of every run (library
 # docs/work-system.md); the schedule is only a fallback (GitHub may delay or skip it).
 name: reconcile
@@ -38,7 +43,8 @@ on:
 
 # issues/pull-requests write: the edit wake posts the comment `wake` on PR #1 of this
 # repository (tools/reconcile.py, wake_step; owner Q50 part 2). contents write: the edit wake
-# records its time in state/edit-wake.json of this repository (13-audit-9 N1); a commit made
+# records its time in state/edit-wake.json of this repository (13-audit-9 N1), and every pass
+# writes state/reconcile-pass.json (item 13 phase 3); a commit made
 # with the workflow token starts no other workflow.
 permissions:
   contents: write

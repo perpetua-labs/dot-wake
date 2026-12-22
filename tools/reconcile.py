@@ -18,6 +18,11 @@ wake_step). The reference is the newest of the last wake file, the newest commen
 and the start of the newest ledger run. The ledger lock in perpetua-labs/state must not be
 held, and the change must come from another account than the dot's. Unknown actor: no wake.
 
+At the end of a pass that got through the repository loop (not in a dry run) it writes
+state/reconcile-pass.json on main of dot-wake (PASS_PATH): the start and end time of the pass,
+a hashed key of every issue repository scanned without error, and the blob SHA of this file
+(record_pass; item 13 phase 3, the Dot's money and publication approval).
+
 Before any write it checks STOP on main of perpetua-labs/dot-wake and
 perpetua-labs/state; when either has STOP or cannot be read, it does nothing
 (cannot be read: exit code 1, a token permission is missing).
@@ -33,6 +38,7 @@ Usage:
 import argparse
 import base64
 import datetime
+import hashlib
 import http.client
 import json
 import os
@@ -1199,8 +1205,73 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
     return False
 
 
+# Pass record (item 13 phase 3): after a pass that got through the repository loop, the
+# reconciler writes state/reconcile-pass.json on main of this repository (workflow token, as
+# the edit wake file): when the pass started, when it ended, a key of every issue repository
+# whose scan ended without any read or write error, and the blob SHA of this file. The Dot
+# reads it through its connector: a go issue at money or publication whose updated_at lies
+# before started_at was seen by this pass and kept go, so the reconciler found it approved
+# (a not-approved one loses go, which moves updated_at past started_at). The file is public:
+# it holds no repository name, title or body, only the first 16 hex characters of the
+# SHA-256 of each lower-case repository name.
+PASS_PATH = "state/reconcile-pass.json"
+PASS_VERSION = 1
+# started_at is the runner clock at the start of the pass minus this margin, so a runner clock
+# ahead of GitHub's cannot date a change after the start as before it
+PASS_CLOCK_MARGIN = datetime.timedelta(seconds=60)
+
+
+def repo_key(name):
+    """Key of an issue repository in the pass record: the first 16 hex characters of the
+    SHA-256 of its lower-case name (without the org)."""
+    return hashlib.sha256(name.lower().encode("utf-8")).hexdigest()[:16]
+
+
+def git_blob_sha(data):
+    """Git blob SHA-1 of bytes (`blob <length>\\0` and the bytes)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def own_blob_sha():
+    """Blob SHA of the reconcile.py that runs (the workflow runs the file of its commit)."""
+    with open(os.path.abspath(__file__), "rb") as fh:
+        return git_blob_sha(fh.read())
+
+
+def _utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def pass_record(started_at, finished_at, names, rules_blob):
+    """The pass record: names are the lower-case names of the repositories scanned without
+    error; only their keys are written, sorted."""
+    return {"version": PASS_VERSION, "started_at": started_at, "finished_at": finished_at,
+            "repos": sorted({repo_key(name) for name in names}), "rules_blob": rules_blob}
+
+
+def record_pass(wake_api, record, out):
+    """Write the pass record to PASS_PATH on main of dot-wake (replacing the last one).
+    Returns True when written. A failed read or write is an error of the run (red): the old
+    record stays, which only makes more issues stale for the Dot (fail closed)."""
+    try:
+        try:
+            _, sha = wake_api.file_entry(WAKE_REPO, PASS_PATH)
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+            sha = None
+        text = json.dumps(record, sort_keys=True) + "\n"
+        wake_api.put_file(WAKE_REPO, PASS_PATH, text,
+                          "reconcile pass %s" % record["finished_at"], sha)
+    except ERRORS as exc:
+        out("pass: error: record not written (%s)" % exc)
+        return False
+    out("pass: recorded in %s (%d repositories)" % (PASS_PATH, len(record["repos"])))
+    return True
+
+
 def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, reader=None,
-        prior_errors=0):
+        prior_errors=0, record=None, clock=None, write_pass=False):
     """Reconcile all open issues of every target, then the edit wake (when wake_api is
     given). Returns (violations, errors). targets: [Target] (item 21; default: api alone,
     keys `#<N>`); reader reads the ledger for the wake (default api). prior_errors: errors
@@ -1210,10 +1281,22 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
     whole: no label of it is touched on partial data, the run counts it as unreadable and
     as an error (red). An error on one issue is logged and counted; the other issues still
     run. The edit wake uses the targets that were read: a wake only adds work.
+
+    record: a dict that run() fills for the pass record (main writes it): started_at (taken
+    before the first issue list read, minus PASS_CLOCK_MARGIN), finished_at, and names, the
+    lower-case names of the targets whose scan had no error (list, issue and wake reads and
+    writes). write_pass: also write the pass record (main does; not in a dry run, only with
+    wake_api, and only once the repository loop is through). clock: a callable giving the
+    current UTC datetime (tests).
     """
+    clock = clock or _utc_now
+    if write_pass and record is None:
+        record = {}
+    started_at = (clock() - PASS_CLOCK_MARGIN).strftime(ISO)
     if targets is None:
         targets = [Target(api, "")]
     pairs = []
+    bad = set()  # ids of the targets with an error in this pass
     changed = violations = unreadable = 0
     errors = prior_errors
     for target in targets:
@@ -1222,6 +1305,7 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
         except ERRORS as exc:
             errors += 1
             unreadable += 1
+            bad.add(id(target))
             out("%s error: issue list unreadable, repository skipped (%s)"
                 % (target.log_name or "repository", target.error_text(exc)))
             continue
@@ -1232,6 +1316,7 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
                 c, v = reconcile_issue(target.api, issue, dry_run, out, key)
             except ERRORS as exc:
                 errors += 1
+                bad.add(id(target))
                 out("%s error: %s" % (key, target.error_text(exc)))
                 continue
             changed += c
@@ -1245,13 +1330,28 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
             errors += 1
             out("wake: error: %s" % exc)
         errors += len(failed)
+        for target, issue in pairs:  # a failed change read of the wake is a read error too
+            if target.key(issue["number"]) in failed:
+                bad.add(id(target))
+    if record is not None:
+        record["started_at"] = started_at
+        record["finished_at"] = clock().strftime(ISO)
+        # a target built by hand without its full name cannot be keyed: never listed
+        record["names"] = [t.full_name.rpartition("/")[2].lower() for t in targets
+                           if id(t) not in bad and t.full_name]
+        # the pass got through the repository loop: record it (never in a dry run)
+        if write_pass and not dry_run and wake_api is not None:
+            rec = pass_record(started_at, record["finished_at"], record["names"],
+                              own_blob_sha())
+            if not record_pass(wake_api, rec, out):
+                errors += 1
     out("summary: repos=%d unreadable=%d open=%d changed=%d violations=%d errors=%d%s" % (
         len(targets), unreadable, len(pairs), changed, violations, errors,
         " (dry-run)" if dry_run else ""))
     return violations, errors
 
 
-def main(argv=None, out=print, make_api=None):
+def main(argv=None, out=print, make_api=None, clock=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--org", default=ORG)
     parser.add_argument("--repo", action="append", default=[],
@@ -1297,9 +1397,11 @@ def main(argv=None, out=print, make_api=None):
     if not targets:
         out("error: no issue repository found in the org, nothing reconciled")
         return 1
+    record = {}
     try:
         _, errors = run(None, dry_run=args.dry_run, out=out, wake_api=wake_api,
-                        targets=targets, reader=reader, prior_errors=list_errors)
+                        targets=targets, reader=reader, prior_errors=list_errors,
+                        record=record, clock=clock, write_pass=True)
     except ERRORS as exc:
         out("error: %s" % exc)
         return 1

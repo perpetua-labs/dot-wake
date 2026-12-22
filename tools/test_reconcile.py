@@ -64,13 +64,16 @@ def wake_file_text(value):
 class EditWakeStore:
     """state/edit-wake.json of dot-wake in the fakes: text (None: 404) and the writes."""
 
-    def __init__(self, edit_file=None, fail_put=None):
+    def __init__(self, edit_file=None, fail_put=None, pass_file=None):
         self.edit_file = edit_file  # the text, an exception to raise, or None (404)
+        self.pass_file = pass_file  # state/reconcile-pass.json, the same forms
         self.fail_put = fail_put  # exception raised by put_file
         self.puts = []
 
     def file_entry(self, repo, path):
         self.calls.append(("entry", repo, path))
+        if path == reconcile.PASS_PATH:
+            return wake_file_text(self.pass_file), ("sha-p" if self.pass_file else None)
         return wake_file_text(self.edit_file), ("sha-1" if self.edit_file else None)
 
     def put_file(self, repo, path, text, message, sha=None):
@@ -78,7 +81,10 @@ class EditWakeStore:
         if self.fail_put is not None:
             raise self.fail_put
         self.puts.append((repo, path, json.loads(text), message, sha))
-        self.edit_file = text
+        if path == reconcile.PASS_PATH:
+            self.pass_file = text
+        else:
+            self.edit_file = text
 
 
 class FakeApi(EditWakeStore):
@@ -1591,8 +1597,10 @@ class EditWakeTests(unittest.TestCase):
         code = reconcile.main([], out=lambda s: None, make_api=one_repo(api))
         self.assertEqual(code, 0)
         self.assertIn(("comment", 1, "wake"), api.calls)
-        self.assertEqual([p[:3] for p in api.puts], [
-            (reconcile.WAKE_REPO, reconcile.EDIT_WAKE_PATH, api.puts[0][2])])
+        # the edit wake file, then the pass record at the end of the pass (item 13 phase 3)
+        self.assertEqual([p[:2] for p in api.puts], [
+            (reconcile.WAKE_REPO, reconcile.EDIT_WAKE_PATH),
+            (reconcile.WAKE_REPO, reconcile.PASS_PATH)])
 
     # 13-audit-9 N1: the reconciler records its own edit wake as a fourth reference mark
 
@@ -2043,7 +2051,7 @@ class CountingApi(FakeApi):
         return self.issues
 
 
-def org_main(entries, apis, argv=(), reader=None, wake=None):
+def org_main(entries, apis, argv=(), reader=None, wake=None, clock=None):
     """Run main() over an org listing; apis: repo name -> api. Returns (code, lines, made)."""
     reader = reader or OrgReader(entries)
     wake = wake or WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
@@ -2054,7 +2062,7 @@ def org_main(entries, apis, argv=(), reader=None, wake=None):
         return apis[full.split("/", 1)[1]]
     lines = []
     code = reconcile.main(list(argv), out=lines.append,
-                          make_api=lambda: (reader, wake, repo_api))
+                          make_api=lambda: (reader, wake, repo_api), clock=clock)
     return code, lines, made
 
 
@@ -2577,6 +2585,158 @@ class BacklogExemptTests(unittest.TestCase):
         foreign["user"] = {"login": "someone-else"}
         pairs = [(target, backlog), (target, plain), (target, foreign)]
         self.assertEqual([f[3] for f in reconcile.edited_go(pairs)], [8, 9])
+
+
+class PassRecordTests(unittest.TestCase):
+    """Item 13 phase 3: state/reconcile-pass.json after a pass that got through the repository
+    loop (start time, keys of the repositories scanned without error, blob of this file)."""
+
+    START = datetime.datetime(2026, 12, 22, 6, 0, 0, tzinfo=datetime.timezone.utc)
+
+    def clock(self, log=None):
+        times = iter([self.START, self.START + datetime.timedelta(seconds=42)])
+
+        def now():
+            if log is not None:
+                log.append("clock")
+            return next(times)
+        return now
+
+    @staticmethod
+    def key(name):
+        return hashlib.sha256(name.lower().encode("utf-8")).hexdigest()[:16]
+
+    @staticmethod
+    def own_blob():
+        with open(os.path.join(HERE, "reconcile.py"), "rb") as fh:
+            data = fh.read()
+        return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+    def passes(self, wake):
+        return [p for p in wake.puts if p[1] == reconcile.PASS_PATH]
+
+    def run_org(self, entries, apis, argv=(), wake=None, log=None):
+        wake = wake or WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        code, lines, _ = org_main(entries, apis, argv=argv, wake=wake, clock=self.clock(log))
+        return code, lines, wake
+
+    def test_record_contents(self):
+        apis = {"Repo-A": FakeApi([AGENT_CLARIFY(3)]), HIDDEN: FakeApi([issue(5, ["go"])])}
+        code, lines, wake = self.run_org(
+            [repo_entry("Repo-A", 1), repo_entry(HIDDEN, 77, private=True)], apis)
+        self.assertEqual(code, 0)
+        [(repo, path, data, message, sha)] = self.passes(wake)
+        self.assertEqual((repo, path, sha), (reconcile.WAKE_REPO, "state/reconcile-pass.json", None))
+        self.assertEqual(data, {
+            "version": 1,
+            "started_at": "2026-12-22T05:59:00Z",  # the start minus the 60 s clock margin
+            "finished_at": "2026-12-22T06:00:42Z",
+            "repos": sorted([self.key("repo-a"), self.key(HIDDEN)]),
+            "rules_blob": self.own_blob()})
+        self.assertEqual(data["rules_blob"], reconcile.own_blob_sha())
+        self.assertEqual(message, "reconcile pass 2026-12-22T06:00:42Z")
+        self.assertIn("pass: recorded in state/reconcile-pass.json (2 repositories)", lines)
+        self.assertTrue(lines[-1].startswith("summary: "))
+
+    def test_rules_blob_equals_git(self):
+        try:
+            out = subprocess.run(["git", "hash-object", os.path.join(HERE, "reconcile.py")],
+                                 capture_output=True, text=True, check=True).stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("git not available")
+        self.assertEqual(reconcile.own_blob_sha(), out)
+
+    def test_started_at_is_taken_before_the_first_issue_list_read(self):
+        log = []
+
+        class Logged(FakeApi):
+            def open_issues(self):
+                log.append("list")
+                return super().open_issues()
+        _, _, wake = self.run_org([repo_entry("repo-a", 1)], {"repo-a": Logged([])}, log=log)
+        self.assertEqual(log[:2], ["clock", "list"])
+        self.assertEqual(self.passes(wake)[0][2]["started_at"], "2026-12-22T05:59:00Z")
+
+    def test_existing_record_is_replaced_with_its_sha(self):
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),),
+                       edit_file=None)
+        wake.pass_file = json.dumps({"version": 1})
+        self.run_org([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])}, wake=wake)
+        self.assertEqual(self.passes(wake)[0][4], "sha-p")
+
+    def test_repo_with_an_error_is_not_listed(self):
+        unreadable = UnreadableRepo(reconcile.ApiError("HTTP 500 on GET x", 500))
+        # a failed label write on one issue
+        failing = FakeApi([issue(4, ["go"], text="x")], fail_remove=[4])
+        ok = FakeApi([AGENT_CLARIFY(3)])
+        code, lines, wake = self.run_org(
+            [repo_entry("repo-a", 1), repo_entry("repo-b", 2), repo_entry(HIDDEN, 3, private=True)],
+            {"repo-a": ok, "repo-b": failing, HIDDEN: unreadable})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.passes(wake)[0][2]["repos"], [self.key("repo-a")])
+
+    def test_repo_with_a_failed_wake_read_is_not_listed(self):
+        reader = OrgReader([repo_entry("repo-a", 1), repo_entry("repo-b", 2)],
+                           ledger={"lock": None, "runs": [{"time": "2026-12-21T11:00:00Z"}]})
+        bad = FakeApi([go_issue(5, "2026-12-22T05:58:00Z")],
+                      last={5: reconcile.ApiError("HTTP 502 on POST graphql", 502)})
+        good = FakeApi([go_issue(6, "2026-12-21T10:00:00Z")])
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        code, _, _ = org_main(None, {"repo-a": good, "repo-b": bad}, reader=reader, wake=wake,
+                              clock=self.clock())
+        self.assertEqual(code, 1)
+        self.assertEqual(self.passes(wake)[0][2]["repos"], [self.key("repo-a")])
+
+    def test_dry_run_writes_no_record(self):
+        code, lines, wake = self.run_org([repo_entry("repo-a", 1)],
+                                         {"repo-a": FakeApi([AGENT_CLARIFY(3)])},
+                                         argv=["--dry-run"])
+        self.assertEqual(code, 0)
+        self.assertEqual(wake.puts, [])
+        self.assertNotIn(("entry", reconcile.WAKE_REPO, reconcile.PASS_PATH), wake.calls)
+        self.assertFalse([line for line in lines if line.startswith("pass:")])
+
+    def test_no_org_list_writes_no_record(self):
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        reader = OrgReader(reconcile.ApiError("HTTP 502 on GET orgs", 502))
+        code, _, _ = org_main(None, {}, reader=reader, wake=wake, clock=self.clock())
+        self.assertEqual((code, wake.puts), (1, []))
+
+    def test_stop_writes_no_record(self):
+        for stopped in reconcile.STOP_REPOS:
+            class Stopped(WakeApi):
+                def root_names(self, repo, stopped=stopped):
+                    return ["STOP"] if repo == stopped else ["README.md"]
+            wake = Stopped((comment("bot", "2026-12-20T08:00:00Z"),))
+            code, _, _ = org_main([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])}, wake=wake,
+                                  clock=self.clock())
+            self.assertEqual((code, wake.puts), (0, []), stopped)
+
+    def test_failed_record_write_turns_the_run_red(self):
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),),
+                       fail_put=reconcile.ApiError("HTTP 409 on PUT x", 409))
+        code, lines, _ = self.run_org([repo_entry("repo-a", 1)], {"repo-a": FakeApi([])}, wake=wake)
+        self.assertEqual(code, 1)
+        self.assertIn("pass: error: record not written (HTTP 409 on PUT x)", lines)
+        self.assertIn("errors=1", lines[-1])
+
+    def test_record_holds_no_name_title_or_body(self):
+        apis = {"repo-a": FakeApi([issue(3, ["go"], text=body(), title="TITLE-SECRET")]),
+                HIDDEN: FakeApi([issue(5, ["clarify"])])}
+        _, lines, wake = self.run_org(
+            [repo_entry("repo-a", 1), repo_entry(HIDDEN, 77, private=True)], apis)
+        text = json.dumps(self.passes(wake)[0][2])
+        for word in (HIDDEN, "repo-a", "repo-77", "TITLE", "secret", OWNER):
+            self.assertNotIn(word, text)
+        self.assertEqual(set(self.passes(wake)[0][2]), {"version", "started_at", "finished_at",
+                                                         "repos", "rules_blob"})
+        self.assertNotIn(HIDDEN, "\n".join(lines))
+
+    def test_run_alone_writes_nothing(self):
+        # run() without write_pass (every older test) never writes the record
+        wake = WakeApi(())
+        reconcile.run(FakeApi([]), out=lambda s: None, wake_api=wake, now=NOW)
+        self.assertEqual(self.passes(wake), [])
 
 
 if __name__ == "__main__":
