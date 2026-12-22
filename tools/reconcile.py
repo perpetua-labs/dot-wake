@@ -18,6 +18,13 @@ wake_step). The reference is the newest of the last wake file, the newest commen
 and the start of the newest ledger run. The ledger lock in perpetua-labs/state must not be
 held, and the change must come from another account than the dot's. Unknown actor: no wake.
 
+At the end of a full pass over every issue repository of the org without any error (not in a
+dry run, only on a GitHub Actions runner and only with the workflow token DOT_WAKE_TOKEN) it
+writes state/reconcile-pass.json on the branch reconcile-pass of dot-wake (PASS_PATH,
+PASS_BRANCH): the start and end time of the pass and the blob SHA of this file (record_pass;
+item 13 phase 3, the Dot's money and publication approval). STOP is checked again right before
+that write.
+
 Before any write it checks STOP on main of perpetua-labs/dot-wake and
 perpetua-labs/state; when either has STOP or cannot be read, it does nothing
 (cannot be read: exit code 1, a token permission is missing).
@@ -33,6 +40,7 @@ Usage:
 import argparse
 import base64
 import datetime
+import hashlib
 import http.client
 import json
 import os
@@ -597,9 +605,10 @@ def _file_text(answer):
         raise ApiError("file content is not base64 UTF-8 text") from None
 
 
-def _put_payload(text, message, sha):
-    """Body of a contents API write on main; sha names the blob it replaces (None: new file)."""
-    payload = {"message": message, "branch": "main",
+def _put_payload(text, message, sha, branch="main"):
+    """Body of a contents API write on branch; sha names the blob it replaces (None: new
+    file)."""
+    payload = {"message": message, "branch": branch,
                "content": base64.b64encode(text.encode("utf-8")).decode("ascii")}
     if sha:
         payload["sha"] = sha
@@ -717,23 +726,47 @@ class HttpApi:
             raise ApiError("unexpected comments answer on issue %d" % number)
         return first[-1]["created_at"] if first else None
 
-    def _contents(self, repo, path):
-        return self._call("GET", "repos/%s/contents/%s?ref=main"
-                          % (repo, urllib.parse.quote(path)))[0]
+    def _contents(self, repo, path, ref="main"):
+        return self._call("GET", "repos/%s/contents/%s?ref=%s"
+                          % (repo, urllib.parse.quote(path), urllib.parse.quote(ref)))[0]
+
+    def _get(self, path):
+        return self._call("GET", path)[0]
+
+    def _post(self, path, payload):
+        return self._call("POST", path, payload)[0]
+
+    def ensure_branch(self, repo, branch, base="main"):
+        """Make branch from the head of base when it does not exist (needs Contents write).
+        Returns True when it was made. Any other error than a 404 on the branch raises."""
+        try:
+            self._get("repos/%s/git/ref/heads/%s" % (repo, urllib.parse.quote(branch)))
+            return False
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+        head = self._get("repos/%s/git/ref/heads/%s" % (repo, urllib.parse.quote(base)))
+        target = head.get("object") if isinstance(head, dict) else None
+        sha = target.get("sha") if isinstance(target, dict) else None
+        if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}", sha):
+            raise ApiError("unexpected ref answer for " + base)
+        self._post("repos/%s/git/refs" % repo, {"ref": "refs/heads/" + branch, "sha": sha})
+        return True
 
     def file_text(self, repo, path):
         """Text of a file on main of repo (needs Contents read on repo)."""
         return _file_text(self._contents(repo, path))
 
-    def file_entry(self, repo, path):
-        """(text, blob sha) of a file on main of repo; the sha is needed to update it."""
-        answer = self._contents(repo, path)
+    def file_entry(self, repo, path, ref="main"):
+        """(text, blob sha) of a file at ref (default main) of repo; the sha is needed to
+        update it."""
+        answer = self._contents(repo, path, ref)
         return _file_text(answer), answer.get("sha")
 
-    def put_file(self, repo, path, text, message, sha=None):
-        """Create or update a file on main of repo (needs Contents write on repo)."""
+    def put_file(self, repo, path, text, message, sha=None, branch="main"):
+        """Create or update a file on branch (default main) of repo (needs Contents write)."""
         self._call("PUT", "repos/%s/contents/%s" % (repo, urllib.parse.quote(path)),
-                   _put_payload(text, message, sha))
+                   _put_payload(text, message, sha, branch))
 
     def recent_changes(self, number):
         """[(time, login)] of the recent body edits and label changes of issue `number`."""
@@ -786,13 +819,20 @@ class GhApi(HttpApi):
         comments = self._paged("repos/%s/issues/%d/comments?per_page=100" % (self.repo, number))
         return comments[-1]["created_at"] if comments else None
 
-    def _contents(self, repo, path):
-        return self._gh(["repos/%s/contents/%s?ref=main" % (repo, urllib.parse.quote(path))])
+    def _contents(self, repo, path, ref="main"):
+        return self._gh(["repos/%s/contents/%s?ref=%s"
+                         % (repo, urllib.parse.quote(path), urllib.parse.quote(ref))])
 
-    def put_file(self, repo, path, text, message, sha=None):
+    def _get(self, path):
+        return self._gh([path])
+
+    def _post(self, path, payload):
+        return self._gh(["-X", "POST", "--input", "-", path], payload)
+
+    def put_file(self, repo, path, text, message, sha=None, branch="main"):
         self._gh(["-X", "PUT", "--input", "-",
                   "repos/%s/contents/%s" % (repo, urllib.parse.quote(path))],
-                 _put_payload(text, message, sha))
+                 _put_payload(text, message, sha, branch))
 
     def remove_label(self, number, name):
         try:
@@ -815,8 +855,9 @@ STOP_REPOS = ("perpetua-labs/dot-wake", "perpetua-labs/state")
 ERRORS = (ApiError, ValueError, OSError, http.client.HTTPException)
 
 
-def stop_check(sources, out=print):
-    """sources: [(repo, api)]. Returns "ok", "stop" or "unverified".
+def stop_check(sources, out=print, after="nothing reconciled"):
+    """sources: [(repo, api)]. Returns "ok", "stop" or "unverified". after: the end of the
+    log line (what is not done).
 
     The root listing proves Contents read access, so a missing STOP is never
     confused with a missing permission (a private repo answers 404 for both).
@@ -827,10 +868,10 @@ def stop_check(sources, out=print):
         try:
             names = api.root_names(repo)
         except ERRORS as exc:
-            out("error: cannot verify STOP in %s (%s), nothing reconciled" % (repo, exc))
+            out("error: cannot verify STOP in %s (%s), %s" % (repo, exc, after))
             return "unverified"
         if "STOP" in names:
-            out("stopped: STOP file present in %s, nothing reconciled" % repo)
+            out("stopped: STOP file present in %s, %s" % (repo, after))
             return "stop"
     return "ok"
 
@@ -1199,8 +1240,90 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
     return False
 
 
+# Pass record (item 13 phase 3): after a full pass over every issue repository of the org in
+# which no read or write failed (all or nothing), the reconciler writes
+# state/reconcile-pass.json on the branch reconcile-pass of this repository (workflow token):
+# when the pass started, when it ended, and the blob SHA of this file. The Dot reads it
+# through its connector at that ref: a go issue at money or publication whose updated_at lies
+# before started_at was seen by this pass and kept go, so the reconciler found it approved
+# (a not-approved one loses go, which moves updated_at past started_at). A pass with any error
+# writes nothing: the old record stays, and its older started_at only makes more issues stale
+# for the Dot (fail closed). The file is public and names no repository, not even as a hash
+# (a hash of a short name can be confirmed by guessing). Its own branch keeps the history of
+# main free of one commit per pass.
+PASS_PATH = "state/reconcile-pass.json"
+PASS_BRANCH = "reconcile-pass"
+# version 2: no repository list; the Dot refuses a record of any other version (fail closed)
+PASS_VERSION = 2
+# started_at is the runner clock at the start of the pass minus this margin, so a runner clock
+# ahead of GitHub's cannot date a change after the start as before it
+PASS_CLOCK_MARGIN = datetime.timedelta(seconds=60)
+# Only a GitHub Actions runner writes the record: GitHub keeps its clock in sync. A local clock
+# can run any amount ahead, which would date a change after the start as before it.
+PASS_RUNNER_VALUE = "true"
+
+
+def pass_blocker(environ, pass_api):
+    """Why a full pass may not write the record, or None. Only a run with GITHUB_ACTIONS
+    exactly "true" (a runner) and the workflow token (pass_api: DOT_WAKE_TOKEN, never
+    LIBRARY_TOKEN, whose commits would start workflows) writes it."""
+    if environ.get("GITHUB_ACTIONS") != PASS_RUNNER_VALUE:
+        return "not a GitHub Actions run, only a runner clock is trusted"
+    if pass_api is None:
+        return "no workflow token DOT_WAKE_TOKEN, the record is written with it only"
+    return None
+
+
+def git_blob_sha(data):
+    """Git blob SHA-1 of bytes (`blob <length>\\0` and the bytes)."""
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def own_blob_sha():
+    """Blob SHA of the reconcile.py that runs (the workflow runs the file of its commit)."""
+    with open(os.path.abspath(__file__), "rb") as fh:
+        return git_blob_sha(fh.read())
+
+
+def _utc_now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def pass_record(started_at, finished_at, rules_blob):
+    """The pass record: no repository is named (a full pass covers every issue repository)."""
+    return {"version": PASS_VERSION, "started_at": started_at, "finished_at": finished_at,
+            "rules_blob": rules_blob}
+
+
+def record_pass(wake_api, record, out):
+    """Write the pass record to PASS_PATH on PASS_BRANCH of dot-wake (replacing the last one).
+    A missing branch is made from main first (one time). Returns True when written. A failed
+    read, branch creation or write is an error of the run (red): the old record stays, which
+    only makes more issues stale for the Dot (fail closed). A commit or branch made with the
+    workflow token starts no workflow."""
+    try:
+        try:
+            _, sha = wake_api.file_entry(WAKE_REPO, PASS_PATH, ref=PASS_BRANCH)
+        except ApiError as exc:
+            if exc.status != 404:
+                raise
+            # 404: the file or the whole branch is missing; make the branch if needed
+            if wake_api.ensure_branch(WAKE_REPO, PASS_BRANCH, "main"):
+                out("pass: branch %s created from main" % PASS_BRANCH)
+            sha = None
+        text = json.dumps(record, sort_keys=True) + "\n"
+        wake_api.put_file(WAKE_REPO, PASS_PATH, text,
+                          "reconcile pass %s" % record["finished_at"], sha, branch=PASS_BRANCH)
+    except ERRORS as exc:
+        out("pass: error: record not written (%s)" % exc)
+        return False
+    out("pass: recorded in %s on branch %s" % (PASS_PATH, PASS_BRANCH))
+    return True
+
+
 def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, reader=None,
-        prior_errors=0):
+        prior_errors=0, record=None, clock=None, write_pass=False, pass_api=None,
+        started=None, stop_sources=None):
     """Reconcile all open issues of every target, then the edit wake (when wake_api is
     given). Returns (violations, errors). targets: [Target] (item 21; default: api alone,
     keys `#<N>`); reader reads the ledger for the wake (default api). prior_errors: errors
@@ -1210,7 +1333,21 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
     whole: no label of it is touched on partial data, the run counts it as unreadable and
     as an error (red). An error on one issue is logged and counted; the other issues still
     run. The edit wake uses the targets that were read: a wake only adds work.
+
+    record: a dict that run() fills with the times of the pass record: started_at (started,
+    which main takes before the org list read, else the clock before the first issue list
+    read, minus PASS_CLOCK_MARGIN) and finished_at. write_pass: also write the pass record
+    with pass_api (main does, only for a full pass over every issue repository of the org on
+    a runner with the workflow token; never in a dry run, never without pass_api). All or
+    nothing: the record is written only when the pass had no error at all (prior_errors,
+    list, issue and wake reads and writes) and stop_sources show no STOP right before the
+    write; else the old record stays. clock: a callable giving the current UTC datetime
+    (tests).
     """
+    clock = clock or _utc_now
+    if write_pass and record is None:
+        record = {}
+    started_at = ((started or clock()) - PASS_CLOCK_MARGIN).strftime(ISO)
     if targets is None:
         targets = [Target(api, "")]
     pairs = []
@@ -1244,14 +1381,36 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
         except ERRORS as exc:
             errors += 1
             out("wake: error: %s" % exc)
-        errors += len(failed)
+        errors += len(failed)  # a failed change read of the wake is a read error too
+    if record is not None:
+        record["started_at"] = started_at
+        record["finished_at"] = clock().strftime(ISO)
+        if write_pass and not dry_run and pass_api is not None:
+            if errors:
+                # all or nothing: any error of the pass keeps the old record (fail closed)
+                out("pass: not recorded (%d error%s in this pass), the old record stays"
+                    % (errors, "" if errors == 1 else "s"))
+            else:
+                # STOP set during the pass: no record (a STOP read error is an error, red)
+                state = (stop_check(stop_sources, out, "no pass record written")
+                         if stop_sources else "ok")
+                if state == "unverified":
+                    errors += 1
+                elif state == "ok" and not record_pass(
+                        pass_api, pass_record(started_at, record["finished_at"],
+                                              own_blob_sha()), out):
+                    errors += 1
     out("summary: repos=%d unreadable=%d open=%d changed=%d violations=%d errors=%d%s" % (
         len(targets), unreadable, len(pairs), changed, violations, errors,
         " (dry-run)" if dry_run else ""))
     return violations, errors
 
 
-def main(argv=None, out=print, make_api=None):
+def main(argv=None, out=print, make_api=None, clock=None, environ=None):
+    """environ: the environment (tests; default os.environ). make_api (tests): returns
+    (reader, dot-wake api, repo_api), or with a fourth item the api of the pass record write
+    (None: no workflow token); with three items the dot-wake api writes it."""
+    environ = os.environ if environ is None else environ
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--org", default=ORG)
     parser.add_argument("--repo", action="append", default=[],
@@ -1260,17 +1419,20 @@ def main(argv=None, out=print, make_api=None):
     parser.add_argument("--gh", action="store_true")
     args = parser.parse_args(argv)
     if make_api is not None:  # tests: (reader, dot-wake api, repo_api(full name, log name))
-        reader, wake_api, repo_api = make_api()
+        apis = make_api()
+        reader, wake_api, repo_api = apis[:3]
+        pass_api = apis[3] if len(apis) > 3 else wake_api
         sources = [(repo, wake_api) for repo in STOP_REPOS]
     elif args.gh:
         reader = GhApi(LEDGER_REPO)
         sources = [(repo, reader) for repo in STOP_REPOS]
         wake_api = GhApi(WAKE_REPO)
+        pass_api = None  # the gh login is no workflow token: no pass record
 
         def repo_api(full, shown):
             return GhApi(full, shown)
     else:
-        secret = os.environ.get("LIBRARY_TOKEN", "")
+        secret = environ.get("LIBRARY_TOKEN", "")
         if not secret:
             out("skip: LIBRARY_TOKEN secret not set "
                 "(see docs/owner-setup.md of the work system spec)")
@@ -1279,9 +1441,13 @@ def main(argv=None, out=print, make_api=None):
         # (Contents read on state; without it: cannot verify STOP, do nothing).
         reader = HttpApi(LEDGER_REPO, secret)
         # dot-wake is read with the workflow token
-        own = HttpApi(STOP_REPOS[0], os.environ.get("DOT_WAKE_TOKEN") or secret)
+        workflow_token = environ.get("DOT_WAKE_TOKEN", "")
+        own = HttpApi(STOP_REPOS[0], workflow_token or secret)
         sources = [(STOP_REPOS[0], own), (STOP_REPOS[1], reader)]
         wake_api = own  # the wake comment on PR #1 needs the workflow token (write)
+        # the pass record only with the workflow token: a commit made with LIBRARY_TOKEN (a
+        # PAT) on the record branch would start workflows
+        pass_api = own if workflow_token else None
 
         def repo_api(full, shown):
             return HttpApi(full, secret, shown)
@@ -1289,6 +1455,8 @@ def main(argv=None, out=print, make_api=None):
     if state != "ok":
         # STOP is wanted (green); cannot verify with a set token is a setup fault (red)
         return 1 if state == "unverified" else 0
+    clock = clock or _utc_now
+    started = clock()  # the start of the pass record: before the org list read
     try:
         targets, list_errors = discover(reader, args.org, args.repo, repo_api, out)
     except ERRORS as exc:  # no org list: nothing is reconciled (fail closed)
@@ -1297,9 +1465,17 @@ def main(argv=None, out=print, make_api=None):
     if not targets:
         out("error: no issue repository found in the org, nothing reconciled")
         return 1
+    # the pass record needs a pass over every issue repository of the org: none with --repo
+    # or another org
+    full = not args.repo and args.org.lower() == ORG.lower()
+    blocker = pass_blocker(environ, pass_api) if full else None
+    if blocker and not args.dry_run:
+        out("pass: not recorded (%s), the old record stays" % blocker)
     try:
         _, errors = run(None, dry_run=args.dry_run, out=out, wake_api=wake_api,
-                        targets=targets, reader=reader, prior_errors=list_errors)
+                        targets=targets, reader=reader, prior_errors=list_errors,
+                        clock=clock, write_pass=full and blocker is None, pass_api=pass_api,
+                        started=started, stop_sources=sources)
     except ERRORS as exc:
         out("error: %s" % exc)
         return 1
