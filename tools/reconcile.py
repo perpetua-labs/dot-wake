@@ -563,7 +563,7 @@ def _edit_nodes(graphql, repo, number):
 # Recent changes of one issue (owner Q50 part 2, A8-2, 13-audit-9 N2): the newest
 # RECENT_CHANGES body edits and the newest RECENT_CHANGES label changes, one GraphQL call per
 # issue (bounded cost). Comments, close, reopen and title changes are not asked for: they never
-# wake. More than RECENT_CHANGES changes of one kind since the last wake: only the newest are read.
+# wake. RECENT_CHANGES or more changes of one kind since the last wake: only the newest are read.
 # A full window (RECENT_CHANGES entries of one kind) adds the entry (oldest time of that kind,
 # WINDOW_FULL); when that time lies after the reference, older changes since the reference may
 # be unread, and wake_step wakes fail-safe (13-audit-10 R1). WINDOW_FULL is no GitHub login

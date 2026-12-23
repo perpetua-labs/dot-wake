@@ -2,9 +2,9 @@
 # the last wake (from anyone: this workflow or the credo bridge) is at least
 # WAKE_INTERVAL_MIN ago; a manual run (workflow_dispatch) wakes at any time (owner rule:
 # manual wakes work at any time) unless STOP is set or cannot be read (Not-Aus below).
-# The input force is kept for callers that still pass it; it changes nothing. Every recorded wake updates state/last-wake.json (UTC timestamp +
-# counter); that commit also keeps the repository active so GitHub never disables the
-# schedule.
+# The input force is kept for callers that still pass it; it changes nothing.
+# Every recorded wake updates state/last-wake.json (UTC timestamp + counter); that
+# commit also keeps the repository active so GitHub never disables the schedule.
 #
 # The repository is public, so runner minutes are free and the check runs every 10 min;
 # the minute-17 slot runs in addition (harmless, the interval applies to it too).
