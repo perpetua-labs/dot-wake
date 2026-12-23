@@ -1234,7 +1234,7 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
             if other:
                 out("wake: go issue %s changed by another account since the last wake" % key)
             else:  # 13-audit-10 R1: a full window may hide an older change by another account
-                out("wake: go issue %s, more than %d changes of one kind since the last wake, "
+                out("wake: go issue %s, %d or more changes of one kind since the last wake, "
                     "older ones unread, wake (fail-safe)" % (key, RECENT_CHANGES))
             if dry_run:
                 out("wake: plan comment on PR #%d (dry-run)" % WAKE_PR)

@@ -1,8 +1,8 @@
-# Wakes perpetua-labs-dot by commenting "wake" on PR #1. A scheduled run wakes only when
+# Wakes the dot by commenting "wake" on PR #1. A scheduled run wakes only when
 # the last wake (from anyone: this workflow or the credo bridge) is at least
 # WAKE_INTERVAL_MIN ago; a manual run (workflow_dispatch) wakes at any time (owner rule:
-# manual wakes work at any time). The input force is kept for callers that still pass it;
-# it changes nothing. Every recorded wake updates state/last-wake.json (UTC timestamp +
+# manual wakes work at any time) unless STOP is set or cannot be read (Not-Aus below).
+# The input force is kept for callers that still pass it; it changes nothing. Every recorded wake updates state/last-wake.json (UTC timestamp +
 # counter); that commit also keeps the repository active so GitHub never disables the
 # schedule.
 #
@@ -17,6 +17,8 @@
 # Runs share the concurrency group wake without cancelling the running one; GitHub keeps at
 # most one pending run per group and cancels an older pending one, so a burst of PR #1
 # comments may record fewer wakes than comments (the comments themselves are unaffected).
+# A pending manual run can be replaced the same way; a replacing scheduled run then sees the
+# wake that just ran and does not wake, so that manual request is dropped.
 #
 # Not-Aus: while a STOP file exists in dot-wake or in state (set by kill-switch.yml in either
 # repository), schedule and manual wakes post no comment and log "stopped". state is read
