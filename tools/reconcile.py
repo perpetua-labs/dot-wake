@@ -109,23 +109,46 @@ APPROVAL_COMMENT = (
     + RECONCILER_MARKER
 )
 
-HEADING = re.compile(r"^#{2,3}\s+(.+?)\s*$")
+# A form section opens with its heading as GitHub renders the issue form: this prefix and the
+# field label, alone on its line (trailing blanks allowed), outside a fenced code block
+# (13-audit-2 F8). Any other heading line is text of the section it stands in.
+FORM_HEADING = "### "
 
 
 # ---------------------------------------------------------------- parsing
 
 
+def _form_heading(line):
+    """The form section a line opens ("### <label>", trailing blanks and tabs allowed), or None."""
+    if not line.startswith(FORM_HEADING):
+        return None
+    name = line[len(FORM_HEADING):].rstrip(" \t")
+    return name if name in FORM_RANK else None
+
+
 def _split_sections(body):
-    """[(heading, value)] for '## X' / '### X' sections, in body order."""
+    """[(form section, value)] in body order. Only a form heading (_form_heading) outside a fenced
+    code block opens a section (fences as in has_backlog_marker); every other line, other headings
+    included, is text of the open section, and text before the first section is ignored."""
     out = []
     current = None
     lines = []
+    fence = None
     for line in _lf(body).splitlines():
-        m = HEADING.match(line)
-        if m:
+        match = FENCE.match(line)
+        name = None
+        if fence is None:
+            if match and not (match.group(1)[0] == "`" and "`" in match.group(2)):
+                fence = match.group(1)
+            else:
+                name = _form_heading(line)
+        elif (match and match.group(1)[0] == fence[0] and len(match.group(1)) >= len(fence)
+              and not match.group(2).strip()):
+            fence = None
+        if name is not None:
             if current is not None:
                 out.append((current, _clean("\n".join(lines))))
-            current = m.group(1)
+            current = name
             lines = []
         elif current is not None:
             lines.append(line)
@@ -135,17 +158,27 @@ def _split_sections(body):
 
 
 def parse_sections(body):
-    """Return {heading: value}. A repeated heading keeps its first value (the form
-    field comes first; a later copy is pasted text, 5-audit-6 m1)."""
-    sections = {}
-    for name, value in _split_sections(body):
-        sections.setdefault(name, value)
-    return sections
+    """Return {form section: value} of a body in the shape of the issue form: its sections in
+    the form's order (FORM_RANK), each at most once. Any other body gives {}, so free text that
+    holds the headings out of order or twice is never formatted (13-audit-2 F8; a repeated
+    heading was pasted text, 5-audit-6 m1)."""
+    pairs = _split_sections(body)
+    ranks = [FORM_RANK[name] for name, _ in pairs]
+    if any(a >= b for a, b in zip(ranks, ranks[1:])):
+        return {}
+    return dict(pairs)
 
 
 # Form sections (library .github/ISSUE_TEMPLATE/item.yml); only these names are logged.
 FORM_SECTIONS = REQUIRED_SECTIONS + ["Parent", "Model and effort (wish)", "Model tier", "ui",
                                      "clarify_owner"]
+# Position of each form section in the form; the old name Model tier holds the place of
+# Model and effort (wish), so a body has at most one of the two.
+FORM_ORDER = ["Requirement (verbatim)", "Success Criteria (= DoD)", "Created by", "Parent", "Type",
+              "Priority", "Target repo", "Model and effort (wish)", "Owner gate", "ui",
+              "clarify_owner", "Implemented", "Verify", "History"]
+FORM_RANK = {name: rank for rank, name in enumerate(FORM_ORDER)}
+FORM_RANK["Model tier"] = FORM_RANK["Model and effort (wish)"]
 
 
 def duplicate_sections(body):
