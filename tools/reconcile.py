@@ -21,9 +21,10 @@ held, and the change must come from another account than the dot's. Unknown acto
 At the end of a full pass over every issue repository of the org without any error (not in a
 dry run, only on a GitHub Actions runner and only with the workflow token DOT_WAKE_TOKEN) it
 writes state/reconcile-pass.json on the branch reconcile-pass of dot-wake (PASS_PATH,
-PASS_BRANCH): the start and end time of the pass and the blob SHA of this file (record_pass;
-item 13 phase 3, the Dot's money and publication approval). STOP is checked again right before
-that write.
+PASS_BRANCH): the start and end time of the pass, the blob SHA of this file and, per open issue
+that carries the label parallel, whether an owner login set it (record_pass; item 13 phase 3, the
+Dot's money and publication approval; item 22 A2c, the owner's parallel label). STOP is checked
+again right before that write.
 
 Before any write it checks STOP on main of perpetua-labs/dot-wake and
 perpetua-labs/state; when either has STOP or cannot be read, it does nothing
@@ -993,12 +994,13 @@ def discover(reader, org, only, repo_api, out):
     return [target for _, target in targets], errors
 
 
-def reconcile_issue(api, issue, dry_run, out, key=None):
+def reconcile_issue(api, issue, dry_run, out, key=None, cache=None):
     """Plan and apply one issue. Returns (changed 0 or 1, violations). key: the issue key
-    in the log (default `#<N>`)."""
+    in the log (default `#<N>`). cache: a dict for the issue's reads (events "ev"), so the
+    caller can reuse them."""
     number = issue["number"]
     key = key or "#%d" % number
-    cache = {}
+    cache = {} if cache is None else cache
 
     def events_fn():
         if "ev" not in cache:
@@ -1273,8 +1275,9 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
 # main free of one commit per pass.
 PASS_PATH = "state/reconcile-pass.json"
 PASS_BRANCH = "reconcile-pass"
-# version 2: no repository list; the Dot refuses a record of any other version (fail closed)
-PASS_VERSION = 2
+# version 2: no repository list; version 3 adds `parallel` (item 22 A2c); the Dot refuses a
+# record of any other version (fail closed)
+PASS_VERSION = 3
 # started_at is the runner clock at the start of the pass minus this margin, so a runner clock
 # ahead of GitHub's cannot date a change after the start as before it
 PASS_CLOCK_MARGIN = datetime.timedelta(seconds=60)
@@ -1309,10 +1312,54 @@ def _utc_now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def pass_record(started_at, finished_at, rules_blob):
-    """The pass record: no repository is named (a full pass covers every issue repository)."""
+def pass_record(started_at, finished_at, rules_blob, parallel):
+    """The pass record: no repository is named (a full pass covers every issue repository).
+    parallel: parallel_key -> parallel_entry for every open issue that carries the label."""
     return {"version": PASS_VERSION, "started_at": started_at, "finished_at": finished_at,
-            "rules_blob": rules_blob}
+            "rules_blob": rules_blob, "parallel": parallel}
+
+
+# Item 22 A2c (owner Q80 a): the label that orders parallel work (ledger protocol, Terms,
+# Parallel order). The Dot's verified issue read gets no issue events, so it cannot see who set
+# the label; the pass record keeps that per issue under a hashed key.
+PARALLEL_LABEL = "parallel"
+
+
+def parallel_key(full_name, number, updated_at):
+    """Key of one issue in the record: sha256 hex of `<org>/<repo>#<N>@<updated_at>`, the name in
+    lower case, updated_at as the issue list read gave it. The time binds the entry to the issue
+    as the pass saw it: any later change moves updated_at, and the Dot finds no entry (fail
+    closed). It names nothing in clear text, but it is no secret: whoever guesses the name, the
+    number and the second can confirm them."""
+    text = "%s#%d@%s" % (full_name.lower(), number, updated_at)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _newest_labeled(events, name, actor_ok=None):
+    """The newest `labeled` event of the label name (with actor_ok, only events whose actor login
+    passes it), or None. Events come oldest first: on equal created_at the later event wins (>=),
+    the rule of newest_labeled_event in the issue check of the ledger protocol."""
+    newest = None
+    for ev in events:
+        if ev.get("event") == "labeled" and (ev.get("label") or {}).get("name") == name \
+                and (actor_ok is None or actor_ok((ev.get("actor") or {}).get("login"))) \
+                and (newest is None or (ev.get("created_at") or "") >= (newest.get("created_at") or "")):
+            newest = ev
+    return newest
+
+
+def parallel_entry(events, owners=OWNER_LOGINS):
+    """The record of one issue that carries parallel: by_owner, true when the newest labeled
+    event of it is by an owner login; event, the id (a string) of the newest such event by an
+    owner login, else None. The same values as parallel_by_owner and parallel_owner_label_event
+    of the issue check of the ledger protocol for an issue that carries the label; no login is kept."""
+    newest = _newest_labeled(events, PARALLEL_LABEL)
+    owner_event = _newest_labeled(events, PARALLEL_LABEL, lambda login: is_owner(login, owners))
+    by_owner = newest is not None and is_owner((newest.get("actor") or {}).get("login"), owners)
+    event = None
+    if owner_event is not None and owner_event.get("id") is not None:
+        event = str(owner_event["id"])
+    return {"by_owner": by_owner, "event": event}
 
 
 def record_pass(wake_api, record, out):
@@ -1373,6 +1420,8 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
     pairs = []
     changed = violations = unreadable = 0
     errors = prior_errors
+    # item 22 A2c: only a pass that may write the record reads the events of parallel issues
+    parallel = {} if write_pass and not dry_run and pass_api is not None else None
     for target in targets:
         try:
             issues = [i for i in target.api.open_issues() if "pull_request" not in i]
@@ -1385,8 +1434,16 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
         for issue in sorted(issues, key=lambda i: i["number"]):
             pairs.append((target, issue))
             key = target.key(issue["number"])
+            cache = {}
             try:
-                c, v = reconcile_issue(target.api, issue, dry_run, out, key)
+                c, v = reconcile_issue(target.api, issue, dry_run, out, key, cache)
+                labels = [(label or {}).get("name") for label in issue.get("labels") or []]
+                if (parallel is not None and target.full_name and PARALLEL_LABEL in labels
+                        and isinstance(issue.get("updated_at"), str)):
+                    if "ev" not in cache:
+                        cache["ev"] = target.api.events(issue["number"])
+                    parallel[parallel_key(target.full_name, issue["number"], issue["updated_at"])] = \
+                        parallel_entry(cache["ev"])
             except ERRORS as exc:
                 errors += 1
                 out("%s error: %s" % (key, target.error_text(exc)))
@@ -1418,7 +1475,7 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
                     errors += 1
                 elif state == "ok" and not record_pass(
                         pass_api, pass_record(started_at, record["finished_at"],
-                                              own_blob_sha()), out):
+                                              own_blob_sha(), parallel or {}), out):
                     errors += 1
     out("summary: repos=%d unreadable=%d open=%d changed=%d violations=%d errors=%d%s" % (
         len(targets), unreadable, len(pairs), changed, violations, errors,
