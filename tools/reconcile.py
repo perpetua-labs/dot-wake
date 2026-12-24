@@ -1325,14 +1325,23 @@ def pass_record(started_at, finished_at, rules_blob, parallel):
 PARALLEL_LABEL = "parallel"
 
 
-def parallel_key(full_name, number, updated_at):
-    """Key of one issue in the record: sha256 hex of `<org>/<repo>#<N>@<updated_at>`, the name in
-    lower case, updated_at as the issue list read gave it. The time binds the entry to the issue
-    as the pass saw it: any later change moves updated_at, and the Dot finds no entry (fail
-    closed). It names nothing in clear text, but it is no secret: whoever guesses the name, the
-    number and the second can confirm them."""
-    text = "%s#%d@%s" % (full_name.lower(), number, updated_at)
+def parallel_key(issue_id, updated_at):
+    """Key of one issue in the record: sha256 hex of `<id>@<updated_at>`, id the issue's global
+    GitHub id (the REST field `id`, in decimal), updated_at as the issue list read gave it. No
+    repository name and no issue number go in, so a key confirms no guessed repository name. The
+    time binds the entry to the issue as the pass saw it: any later change moves updated_at, and
+    the Dot finds no entry (fail closed)."""
+    text = "%d@%s" % (issue_id, updated_at)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def parallel_key_of(issue):
+    """parallel_key of an issue list entry, or None (no entry) when its id is no integer above 0
+    (a bool is none) or its updated_at no text."""
+    issue_id, updated_at = issue.get("id"), issue.get("updated_at")
+    if type(issue_id) is not int or issue_id <= 0 or not isinstance(updated_at, str):
+        return None
+    return parallel_key(issue_id, updated_at)
 
 
 def _newest_labeled(events, name, actor_ok=None):
@@ -1438,12 +1447,11 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
             try:
                 c, v = reconcile_issue(target.api, issue, dry_run, out, key, cache)
                 labels = [(label or {}).get("name") for label in issue.get("labels") or []]
-                if (parallel is not None and target.full_name and PARALLEL_LABEL in labels
-                        and isinstance(issue.get("updated_at"), str)):
+                pkey = parallel_key_of(issue)
+                if parallel is not None and PARALLEL_LABEL in labels and pkey is not None:
                     if "ev" not in cache:
                         cache["ev"] = target.api.events(issue["number"])
-                    parallel[parallel_key(target.full_name, issue["number"], issue["updated_at"])] = \
-                        parallel_entry(cache["ev"])
+                    parallel[pkey] = parallel_entry(cache["ev"])
             except ERRORS as exc:
                 errors += 1
                 out("%s error: %s" % (key, target.error_text(exc)))
