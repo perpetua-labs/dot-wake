@@ -2786,10 +2786,11 @@ class PassRecordTests(unittest.TestCase):
         [(repo, path, data, message, sha)] = self.passes(wake)
         self.assertEqual((repo, path, sha), (reconcile.WAKE_REPO, "state/reconcile-pass.json", None))
         self.assertEqual(data, {
-            "version": 2,
+            "version": 3,
             "started_at": "2026-12-22T05:59:00Z",  # the start minus the 60 s clock margin
             "finished_at": "2026-12-22T06:00:42Z",
-            "rules_blob": self.own_blob()})
+            "rules_blob": self.own_blob(),
+            "parallel": {}})  # no open issue carries the label parallel
         self.assertEqual(data["rules_blob"], reconcile.own_blob_sha())
         self.assertEqual(message, "reconcile pass 2026-12-22T06:00:42Z")
         self.assertIn("pass: recorded in state/reconcile-pass.json on branch reconcile-pass",
@@ -3089,7 +3090,8 @@ class PassRecordTests(unittest.TestCase):
             self.assertNotIn(word, text)
         for name in (HIDDEN, "repo-a"):  # no hash of a name, in any length
             self.assertNotIn(self.key(name)[:8], text)
-        self.assertEqual(set(data), {"version", "started_at", "finished_at", "rules_blob"})
+        self.assertEqual(set(data), {"version", "started_at", "finished_at", "rules_blob", "parallel"})
+        self.assertEqual(data["parallel"], {})
         self.assertNotIn(HIDDEN, "\n".join(lines))
 
     def test_run_alone_writes_nothing(self):
@@ -3097,6 +3099,139 @@ class PassRecordTests(unittest.TestCase):
         wake = WakeApi(())
         reconcile.run(FakeApi([]), out=lambda s: None, wake_api=wake, now=NOW)
         self.assertEqual(self.passes(wake), [])
+
+
+AGENT = "agent-login"  # a placeholder login that is no owner login
+
+
+def labeled_id(name, ts, actor, eid):
+    event = labeled(name, ts, actor)
+    event["id"] = eid
+    return event
+
+
+def parallel_issue(number, updated="2026-12-22T05:00:00Z", labels=("go", "feature", "parallel"),
+                   gid=None):
+    item = issue(number, list(labels))
+    item["updated_at"] = updated
+    item["id"] = 900000 + number if gid is None else gid  # the issue's global GitHub id
+    return item
+
+
+class ParallelPassTests(unittest.TestCase):
+    """Item 22 A2c (owner Q80 a): the pass record keeps, per open issue that carries the label
+    parallel, whether the newest labeled event of it is by an owner login and the id of the
+    newest such event by an owner login, under parallel_key (global issue id and updated_at; no
+    repository name, no number, no login)."""
+
+    START = PassRecordTests.START
+    clock = PassRecordTests.clock
+    passes = PassRecordTests.passes
+
+    def run_org(self, entries, apis, argv=(), environ=RUNNER):
+        wake = WakeApi((comment("bot", "2026-12-20T08:00:00Z"),))
+        code, lines, _ = org_main(entries, apis, argv=argv, wake=wake, clock=self.clock(),
+                                  environ=environ)
+        return code, lines, wake
+
+    def test_key_hashes_the_global_id_and_updated_at(self):
+        want = hashlib.sha256("900007@2026-12-22T05:00:00Z".encode("utf-8")).hexdigest()
+        self.assertEqual(reconcile.parallel_key(900007, "2026-12-22T05:00:00Z"), want)
+        self.assertNotEqual(reconcile.parallel_key(900007, "2026-12-22T05:00:01Z"), want)
+        self.assertEqual(reconcile.parallel_key_of(parallel_issue(7)), want)
+
+    def test_key_needs_a_positive_integer_id_and_a_time(self):
+        for gid in (None, 0, -1, True, "900007", 900007.0):
+            item = parallel_issue(7)
+            item["id"] = gid
+            with self.subTest(gid=gid):
+                self.assertIsNone(reconcile.parallel_key_of(item))
+        item = parallel_issue(7)
+        del item["id"]
+        self.assertIsNone(reconcile.parallel_key_of(item))
+        item = parallel_issue(7)
+        item["updated_at"] = None
+        self.assertIsNone(reconcile.parallel_key_of(item))
+
+    def test_entry_mirrors_the_issue_check_fields(self):
+        cases = [
+            ([], {"by_owner": False, "event": None}),
+            ([labeled_id("parallel", "2026-12-21T10:00:00Z", OWNER, 11)], {"by_owner": True, "event": "11"}),
+            ([labeled_id("parallel", "2026-12-21T10:00:00Z", OWNER.upper(), 12)],
+             {"by_owner": True, "event": "12"}),
+            ([labeled_id("parallel", "2026-12-21T10:00:00Z", OWNER, 11),
+              labeled_id("parallel", "2026-12-21T11:00:00Z", AGENT, 13)],
+             {"by_owner": False, "event": "11"}),
+            ([labeled_id("parallel", "2026-12-21T10:00:00Z", AGENT, 13),
+              labeled_id("parallel", "2026-12-21T10:00:00Z", OWNER, 14)],
+             {"by_owner": True, "event": "14"}),  # equal times: the later event wins
+            ([labeled("parallel", "2026-12-21T10:00:00Z", OWNER)], {"by_owner": True, "event": None}),
+            ([labeled_id("go", "2026-12-21T10:00:00Z", OWNER, 15)], {"by_owner": False, "event": None}),
+        ]
+        for events, want in cases:
+            with self.subTest(events=events):
+                self.assertEqual(reconcile.parallel_entry(events), want)
+
+    def test_record_keeps_the_owner_label_of_every_repository(self):
+        owner_ev = [labeled_id("parallel", "2026-12-21T10:00:00Z", OWNER, 101)]
+        agent_ev = [labeled_id("parallel", "2026-12-21T10:00:00Z", AGENT, 102)]
+        apis = {"repo-a": FakeApi([parallel_issue(3), issue(4, ["go", "feature"])], events={3: owner_ev}),
+                HIDDEN: FakeApi([parallel_issue(5, "2026-12-22T04:00:00Z")], events={5: agent_ev})}
+        code, lines, wake = self.run_org(
+            [repo_entry("repo-a", 1), repo_entry(HIDDEN, 77, private=True)], apis)
+        self.assertEqual(code, 0, lines)
+        [(_, _, data, message, _)] = self.passes(wake)
+        self.assertEqual(data["version"], 3)
+        self.assertEqual(data["parallel"], {
+            reconcile.parallel_key(900003, "2026-12-22T05:00:00Z"): {"by_owner": True, "event": "101"},
+            reconcile.parallel_key(900005, "2026-12-22T04:00:00Z"): {"by_owner": False, "event": None}})
+        text = json.dumps(data) + message + "\n".join(lines)
+        for word in (HIDDEN, "repo-77", OWNER, AGENT, "TITLE"):
+            self.assertNotIn(word, text)
+        # no key is a hash of a text that holds a repository name (cold read 132 M1)
+        for name in ("perpetua-labs/" + HIDDEN, "perpetua-labs/repo-a"):
+            for number, updated in ((3, "2026-12-22T05:00:00Z"), (5, "2026-12-22T04:00:00Z")):
+                old = hashlib.sha256(("%s#%d@%s" % (name, number, updated)).encode("utf-8")).hexdigest()
+                self.assertNotIn(old, data["parallel"])
+        # issue 4 carries no parallel: its events are not read for the record
+        self.assertNotIn(("events", 4), apis["repo-a"].calls)
+
+    def test_unreadable_events_of_a_parallel_issue_write_no_record(self):
+        class Failing(FakeApi):
+            def events(self, number):
+                raise reconcile.ApiError("HTTP 502 on GET events", 502)
+        code, lines, wake = self.run_org([repo_entry("repo-a", 1)], {"repo-a": Failing([parallel_issue(3)])})
+        self.assertEqual(code, 1)
+        self.assertEqual(self.passes(wake), [])
+
+    def test_issue_without_updated_at_or_id_gets_no_entry(self):
+        events = {3: [labeled_id("parallel", "2026-12-21T10:00:00Z", OWNER, 101)]}
+        for field in ("updated_at", "id"):
+            item = parallel_issue(3)
+            del item[field]
+            with self.subTest(missing=field):
+                code, lines, wake = self.run_org([repo_entry("repo-a", 1)],
+                                                 {"repo-a": FakeApi([item], events=events)})
+                self.assertEqual(code, 0, lines)
+                self.assertEqual(self.passes(wake)[0][2]["parallel"], {})
+
+    def test_no_record_no_extra_reads(self):
+        # a local run writes no record, so it reads no events for parallel
+        api = FakeApi([parallel_issue(3)])
+        code, _, _ = self.run_org([repo_entry("repo-a", 1)], {"repo-a": api}, environ={})
+        self.assertEqual(code, 0)
+        self.assertNotIn(("events", 3), api.calls)
+
+    def test_no_workflow_sets_owner_logins(self):
+        # The dot's verified issue read takes the owner logins from the default of OWNER_LOGINS in
+        # the reconciler's source; a workflow that set the variable would make the reconciler judge
+        # with another list than the dot (cold read 132 m4).
+        flows = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows")
+        names = sorted(n for n in os.listdir(flows) if n.endswith((".yml", ".yaml")))
+        self.assertTrue(names)
+        for name in names:
+            with open(os.path.join(flows, name), encoding="utf-8") as fh:
+                self.assertNotIn("OWNER_LOGINS", fh.read(), name)
 
 
 class PassBranchApiTests(unittest.TestCase):
