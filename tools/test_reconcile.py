@@ -13,10 +13,15 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-# Owner role in the fixtures: a placeholder login. reconcile reads OWNER_LOGINS at
-# import time, so it is set before the import.
+# Owner role, the dot's account and the ledger repository in the fixtures: placeholders.
+# reconcile reads OWNER_LOGINS, DOT_LOGIN and LEDGER_REPO (repository variables in
+# reconcile.yml) at import time, so they are set before the import.
 OWNER = "owner-login"
+DOT = "dot-login"
+LEDGER = "perpetua-labs/ledger-repo"
 os.environ["OWNER_LOGINS"] = OWNER
+os.environ["DOT_LOGIN"] = DOT
+os.environ["LEDGER_REPO"] = LEDGER
 import reconcile  # noqa: E402
 
 
@@ -198,7 +203,7 @@ def one_repo(api):
     return lambda: (api, api, lambda full, log_name: api)
 
 
-def labeled(name, ts, actor="perpetua-git"):
+def labeled(name, ts, actor=DOT):
     return {"event": "labeled", "label": {"name": name}, "created_at": ts,
             "actor": {"login": actor}}
 
@@ -209,8 +214,9 @@ def comment(login, ts, cid=1, text="secret comment"):
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.join(HERE, "fixtures")
-# Library checkout for the fixture drift check: PERPETUA_LIBRARY or the sibling ../library.
-LIBRARY_DIR = os.environ.get("PERPETUA_LIBRARY") or os.path.join(HERE, "..", "..", "library")
+# Checkout of the work system spec for the fixture drift check: PERPETUA_SPEC (no default
+# path: this public repository names no private repository).
+SPEC_DIR = os.environ.get("PERPETUA_SPEC") or ""
 
 
 def fixture(name):
@@ -219,7 +225,7 @@ def fixture(name):
 
 
 class WorkflowBodyTests(unittest.TestCase):
-    """Exact bodies of library docs-watch.yml and .github/scripts/merge_audit.py
+    """Exact bodies of the spec's docs-watch.yml and .github/scripts/merge_audit.py
     (fixtures generated from those sources): formatted, so their `go` stays."""
 
     def test_workflow_bodies_are_formatted_and_keep_go(self):
@@ -407,7 +413,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [])
 
     def test_agent_issue_at_pilot_gate_may_be_built(self):
-        # pilot is accepted after the build (done -> verified, core AGENTS.md A6 b)
+        # pilot is accepted after the build (done -> verified, rule A6 b of the central agent rules)
         text = body(created_by="agent", type_="feature", **{"Owner gate": "pilot"})
         actions, _ = self.plan(issue(18, ["feature"], text=text))
         self.assertEqual(actions, [("add", "go")])
@@ -446,7 +452,7 @@ class PlanTests(unittest.TestCase):
     def test_owner_gate_comment_is_no_owner_approval(self):
         # posted with the owner's token: carries the reconciler marker
         self.assertIn(reconcile.RECONCILER_MARKER, reconcile.GATE_COMMENT)
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         own = reconcile.GATE_COMMENT.format(problem="empty or invalid")
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77, text=own)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
@@ -498,7 +504,7 @@ class PlanTests(unittest.TestCase):
             text = body(created_by="owner", type_="bug", **{"Owner gate": gate})
             actions, _ = self.plan(issue(31, ["go", "bug"], text=text))
             self.assertEqual(actions, [("remove", "go"), ("add", "clarify")], gate)
-            ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+            ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
             co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
             actions, _ = reconcile.plan_issue(
                 issue(31, ["go", "bug"], text=self.with_approval(77, gate, "owner")),
@@ -507,7 +513,7 @@ class PlanTests(unittest.TestCase):
 
     APPROVAL_URL = "https://github.com/perpetua-labs/repo-a/issues/32#issuecomment-%d"
 
-    def plan_go_at_gate(self, events, comments, gate="money", author="perpetua-git",
+    def plan_go_at_gate(self, events, comments, gate="money", author=DOT,
                         created_by="agent", text=None):
         if text is None:
             text = body(created_by=created_by, type_="bug", **{"Owner gate": gate})
@@ -537,7 +543,7 @@ class PlanTests(unittest.TestCase):
 
     def test_approval_hint_is_no_approval(self):
         self.assertIn(reconcile.RECONCILER_MARKER, reconcile.APPROVAL_COMMENT)
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77,
                       text=reconcile.APPROVAL_COMMENT.format(gate="money"))]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
@@ -560,20 +566,20 @@ class PlanTests(unittest.TestCase):
         # an invalid value (no lift to go, one comment); the dot sets the field, and a
         # go at money must not pass the money gate
         t0 = body(created_by="agent", type_="feature", **{"Owner gate": "rights"})
-        actions, _ = self.plan(issue(52, ["clarify", "feature"], text=t0, author="perpetua-git"))
+        actions, _ = self.plan(issue(52, ["clarify", "feature"], text=t0, author=DOT))
         self.assertEqual(actions, [("comment", reconcile.GATE_COMMENT.format(
             problem="empty or invalid"))])
         t1 = body(created_by="agent", type_="feature", **{"Owner gate": "money"})
-        for actor in (OWNER, "perpetua-git"):
+        for actor in (OWNER, DOT):
             ev = [labeled("go", "2026-12-20T10:00:00Z", actor)]
             actions, _ = reconcile.plan_issue(
-                issue(52, ["go", "feature"], text=t1, author="perpetua-git"),
+                issue(52, ["go", "feature"], text=t1, author=DOT),
                 lambda: ev, lambda: [])
             self.assertEqual(actions[:2], [("remove", "go"), ("add", "clarify")], actor)
 
     def test_gate_change_after_owner_approval(self):
         # the approval is bound to the gate value it names
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77, "money"))
         self.assertEqual(actions, [])
@@ -593,7 +599,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [])
 
     def test_approval_line_without_gate_is_no_approval(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         text = body(created_by="agent", type_="bug", **{"Owner gate": "money"})
         text += "\n\nOwner approval: " + self.APPROVAL_URL % 77 + "\n"
@@ -601,7 +607,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_approval_gate_word_is_case_insensitive(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         text = self.with_approval(77, "money", line_gate="Money")
         actions, _ = self.plan_go_at_gate(ev, co, text=text)
@@ -609,54 +615,54 @@ class PlanTests(unittest.TestCase):
 
     def test_unrelated_owner_comment_does_not_approve_go(self):
         # probe C: an owner comment before the agent's go, without an approval line
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=5)]
         actions, _ = self.plan_go_at_gate(ev, co, gate="publication")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_valid_approval_line_keeps_go(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         actions, notes = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [])
         self.assertTrue(any("approved by owner" in n for n in notes))
 
     def test_approval_line_to_non_owner_comment_goes_back(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        co = [comment("perpetua-git", "2026-12-20T10:00:00Z", cid=77)]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
+        co = [comment(DOT, "2026-12-20T10:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_approval_line_to_reconciler_comment_goes_back(self):
         # the reconciler posts with the owner's token: its own comment is no approval
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         own = reconcile.RAW_COMMENT.format(labels="go")
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77, text=own)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_approval_comment_newer_than_go_goes_back(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T12:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_approval_line_to_missing_comment_goes_back(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(99))
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_go_at_gate_set_by_agent_without_owner_goes_back(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
-        for co in ([], [comment("perpetua-git", "2026-12-20T10:00:00Z")],
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
+        for co in ([], [comment(DOT, "2026-12-20T10:00:00Z")],
                    [comment(OWNER, "2026-12-20T12:00:00Z")]):  # owner comment after go
             actions, _ = self.plan_go_at_gate(ev, co)
             self.assertEqual(actions, [("remove", "go"), ("add", "clarify")], co)
 
     def test_go_at_gate_newest_go_by_agent_counts(self):
         ev = [labeled("go", "2026-12-20T09:00:00Z", OWNER),
-              labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+              labeled("go", "2026-12-20T11:00:00Z", DOT)]
         actions, _ = self.plan_go_at_gate(ev, [])
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
@@ -666,23 +672,23 @@ class PlanTests(unittest.TestCase):
 
     def test_agent_go_on_owner_authored_issue_with_agent_field_is_gated(self):
         # probe I: the field says owner, the author is the agent account -> agent issue
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         actions, _ = self.plan_go_at_gate(ev, [], created_by="owner")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_owner_authored_issue_go_at_gate_is_gated_too(self):
         # 5-audit-6 m3: author and field do not exempt an issue from money/publication
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         actions, _ = self.plan_go_at_gate(ev, [], author=OWNER, created_by="owner")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_missing_author_counts_as_agent(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         actions, _ = self.plan_go_at_gate(ev, [], author=None, created_by="owner")
         self.assertEqual(actions, [("remove", "go"), ("add", "clarify")])
 
     def test_owner_login_is_case_insensitive(self):
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER.upper(), "2026-12-20T10:00:00Z", cid=77)]
         actions, _ = self.plan_go_at_gate(ev, co, text=self.with_approval(77))
         self.assertEqual(actions, [])
@@ -696,15 +702,15 @@ class PlanTests(unittest.TestCase):
         for labels, expected in ((["go", "feature"], [("remove", "go"), ("add", "clarify"), ask]),
                                  (["clarify", "feature"], [ask]),
                                  (["feature"], [("add", "clarify"), ask])):
-            actions, notes = self.plan(issue(41, labels, text=text, author="perpetua-git"))
+            actions, notes = self.plan(issue(41, labels, text=text, author=DOT))
             self.assertEqual(actions, expected, labels)
             self.assertEqual([n for n in notes if n.startswith("VIOLATION")],
                              ["VIOLATION agent issue with invalid Owner gate, handled like "
                               "money"], labels)
         # the gate comment is posted once: an earlier one on the issue suppresses it
-        earlier = [comment("perpetua-git", "2026-12-20T10:00:00Z", cid=4, text=ask[1])]
+        earlier = [comment(DOT, "2026-12-20T10:00:00Z", cid=4, text=ask[1])]
         actions, _ = reconcile.plan_issue(issue(41, ["clarify", "feature"], text=text,
-                                                author="perpetua-git"),
+                                                author=DOT),
                                           lambda: [], lambda: earlier)
         self.assertEqual(actions, [])
 
@@ -717,7 +723,7 @@ class PlanTests(unittest.TestCase):
 
     def test_approval_line_with_crlf_keeps_go(self):
         # body saved with Windows line endings (13-audit-4 A4-3)
-        ev = [labeled("go", "2026-12-20T11:00:00Z", "perpetua-git")]
+        ev = [labeled("go", "2026-12-20T11:00:00Z", DOT)]
         co = [comment(OWNER, "2026-12-20T10:00:00Z", cid=78)]
         text = self.with_approval(78).replace("\n", "\r\n")
         self.assertTrue(reconcile.is_formatted(reconcile.parse_sections(text)))
@@ -728,10 +734,10 @@ class PlanTests(unittest.TestCase):
     def test_owner_field_issue_from_agent_account_is_not_lifted(self):
         # the agent account opened it for the owner: gate none is no gate, so it needs his GO
         text = body(created_by="owner", type_="feature")
-        actions, _ = self.plan(issue(42, ["clarify", "feature"], text=text, author="perpetua-git"))
+        actions, _ = self.plan(issue(42, ["clarify", "feature"], text=text, author=DOT))
         self.assertEqual(actions, [])
         # without status it goes to clarify once (5-audit-5 M1), never to go
-        actions, _ = self.plan(issue(43, ["feature"], text=text, author="perpetua-git"))
+        actions, _ = self.plan(issue(43, ["feature"], text=text, author=DOT))
         self.assertEqual(actions, [("add", "clarify")])
 
     def test_outsider_issue_with_agent_field_is_not_lifted(self):
@@ -749,7 +755,7 @@ class PlanTests(unittest.TestCase):
         actions, _ = self.plan(issue(47, ["clarify", "chore"], text=text, author=OWNER.upper()))
         self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
         # and under the dot's account, which opens chore issues (DOT_LOGIN)
-        actions, _ = self.plan(issue(48, ["clarify", "chore"], text=text, author="perpetua-git"))
+        actions, _ = self.plan(issue(48, ["clarify", "chore"], text=text, author=DOT))
         self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
 
     def test_owner_issue_in_clarify_stays(self):
@@ -804,7 +810,7 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(reconcile.owner_gate(reconcile.parse_sections(text),
                                                reconcile.duplicate_sections(text)))
         actions, notes = self.plan(issue(55, ["clarify", "feature"], text=text,
-                                         author="perpetua-git"))
+                                         author=DOT))
         self.assertEqual(actions, [("remove", "clarify"),
                                    ("comment", reconcile.RAW_COMMENT.format(labels="clarify"))])
         self.assertIn("raw", notes)
@@ -864,7 +870,7 @@ class GateHistoryTests(unittest.TestCase):
         return t + "\n\nOwner approval: %s %s\n" % (gate, self.URL % cid)
 
     def plan(self, text, edits, events, comments):
-        iss = issue(32, ["go", "bug"], text=text, author="perpetua-git")
+        iss = issue(32, ["go", "bug"], text=text, author=DOT)
         iss["created_at"] = self.CREATED
         actions, _ = reconcile.plan_issue(iss, lambda: events, lambda: comments,
                                           edits_fn=lambda: edits)
@@ -878,7 +884,7 @@ class GateHistoryTests(unittest.TestCase):
         edits = [edit("10:05", self.text("money", 77)),
                  edit("10:30", self.text("none", 77)),
                  edit("11:30", self.text("money", 77))]
-        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:06:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), self.BACK)
 
@@ -888,8 +894,8 @@ class GateHistoryTests(unittest.TestCase):
                  edit("10:30", self.text("none", 77)),
                  edit("11:30", self.text("money", 77)),
                  edit("11:50", self.text("money", 78))]
-        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git"),
-                  labeled("go", "2026-12-20T12:00:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:06:00Z", DOT),
+                  labeled("go", "2026-12-20T12:00:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77),
                     comment(OWNER, "2026-12-20T11:45:00Z", cid=78)]
         self.assertEqual(self.plan(self.text("money", 78), edits, events, comments), [])
@@ -902,19 +908,19 @@ class GateHistoryTests(unittest.TestCase):
         # `Owner approval` is no gate change. Gate set at creation, owner GO at 10:00, the
         # line as the first recorded edit at 10:05, go at 10:06: approved in the same run.
         edits = [edit("10:05", self.text("money", 77))]
-        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:06:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         self.assertEqual(self.plan(self.text("money", 77), edits, events, comments), [])
 
     def test_history_not_ending_at_current_body_fails_closed(self):
         edits = [edit("10:05", self.text("money", 77))]
-        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:06:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         current = self.text("money", 77) + "\nedited after the read\n"
         self.assertEqual(self.plan(current, edits, events, comments), self.BACK)
 
     def test_edit_without_time_or_text_fails_closed(self):
-        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:06:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         for bad in ({"editedAt": None, "diff": self.text("money", 77)},
                     {"editedAt": "2026-12-20T10:05:00Z", "diff": None}):
@@ -956,7 +962,7 @@ class GateHistoryTests(unittest.TestCase):
         kept = [edit("10:30", plain), edit("11:00", text)]
         self.assertEqual(reconcile.gate_since(kept, text, None, "money"),
                          "2026-12-20T10:30:00Z")
-        events = [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:06:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         self.assertFalse(reconcile.owner_approved_go(
             text, "money", events, lambda: comments,
@@ -964,12 +970,12 @@ class GateHistoryTests(unittest.TestCase):
 
     def test_body_edits_are_read_only_for_an_approval_line(self):
         plain = body(created_by="agent", type_="bug", **{"Owner gate": "money"})
-        ev = {50: [labeled("go", "2026-12-20T10:06:00Z", "perpetua-git")]}
-        api = FakeApi([issue(50, ["go", "bug"], text=plain, author="perpetua-git")], events=ev)
+        ev = {50: [labeled("go", "2026-12-20T10:06:00Z", DOT)]}
+        api = FakeApi([issue(50, ["go", "bug"], text=plain, author=DOT)], events=ev)
         reconcile.run(api, out=lambda s: None)
         self.assertNotIn(("edits", 50), api.calls)
         api = FakeApi([issue(50, ["go", "bug"], text=self.text("money", 77),
-                             author="perpetua-git")], events=ev,
+                             author=DOT)], events=ev,
                       edits={50: [edit("10:05", self.text("money", 77))]})
         reconcile.run(api, out=lambda s: None)
         self.assertIn(("edits", 50), api.calls)
@@ -994,7 +1000,7 @@ class GateTimeTests(unittest.TestCase):
         return self.gate_text(gate) + "\n\nOwner approval: %s %s\n" % (gate, self.URL % cid)
 
     def plan(self, text, edits, events, comments):
-        iss = issue(32, ["go", "bug"], text=text, author="perpetua-git")
+        iss = issue(32, ["go", "bug"], text=text, author=DOT)
         iss["created_at"] = self.CREATED
         actions, _ = reconcile.plan_issue(iss, lambda: events, lambda: comments,
                                           edits_fn=lambda: edits)
@@ -1019,25 +1025,25 @@ class GateTimeTests(unittest.TestCase):
     def test_approval_before_the_first_edit_that_set_the_gate_is_discarded(self):
         # raw issue, owner comments, the agent formats it (money) and then writes the line
         edits = [edit("10:05", self.gate_text("money")), edit("10:20", self.line_text("money", 77))]
-        events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:30:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T10:00:00Z", cid=77)]
         self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments),
                          self.BACK)
 
     def test_approval_after_the_first_edit_counts(self):
         edits = [edit("10:05", self.gate_text("money")), edit("10:20", self.line_text("money", 77))]
-        events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:30:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T10:10:00Z", cid=77)]
         self.assertEqual(self.plan(self.line_text("money", 77), edits, events, comments), [])
 
     def test_approval_without_body_edits_counts_after_creation(self):
-        events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:30:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T09:30:00Z", cid=77)]
         self.assertEqual(self.plan(self.line_text("money", 77), [], events, comments), [])
 
     def test_approval_before_creation_is_not_counted(self):
         # an approval can only exist after the issue; an older one is never a stale win
-        events = [labeled("go", "2026-12-20T10:30:00Z", "perpetua-git")]
+        events = [labeled("go", "2026-12-20T10:30:00Z", DOT)]
         comments = [comment(OWNER, "2026-12-20T08:59:00Z", cid=77)]
         self.assertEqual(self.plan(self.line_text("money", 77), [], events, comments), self.BACK)
 
@@ -1045,7 +1051,7 @@ class GateTimeTests(unittest.TestCase):
 class ApprovalLineEditTests(unittest.TestCase):
     """V31 (#6 cold read 12 B1, #5 re-audit 9 Q-D): a body edit whose only change is the
     dot's own line `Owner approval` (added, replaced or removed) does not move gate_since,
-    so the approval written in state README step 6 b still holds in step 7 of the same run.
+    so the approval written in ledger README step 6 b still holds in step 7 of the same run.
     Any other body edit keeps the V26 rules."""
 
     URL = "https://github.com/perpetua-labs/repo-a/issues/32#issuecomment-%d"
@@ -1059,7 +1065,7 @@ class ApprovalLineEditTests(unittest.TestCase):
         return self.gate_text(gate, type_) + "\n\nOwner approval: %s %s\n" % (gate, self.URL % cid)
 
     def plan(self, text, edits, events, comments):
-        iss = issue(32, ["go", "bug"], text=text, author="perpetua-git")
+        iss = issue(32, ["go", "bug"], text=text, author=DOT)
         iss["created_at"] = self.CREATED
         actions, _ = reconcile.plan_issue(iss, lambda: events, lambda: comments,
                                           edits_fn=lambda: edits)
@@ -1275,16 +1281,16 @@ class StopTests(unittest.TestCase):
         self.assertIn("stopped: STOP file present in perpetua-labs/dot-wake", lines[0])
 
     def test_stop_in_state_does_nothing(self):
-        code, lines, api = self.main({"perpetua-labs/state": ["STOP", "README.md"]})
+        code, lines, api = self.main({LEDGER: ["STOP", "README.md"]})
         self.assertEqual((code, api.calls), (0, []))
-        self.assertIn("stopped: STOP file present in perpetua-labs/state", lines[0])
+        self.assertIn("stopped: STOP file present in the ledger repository", lines[0])
 
     def test_state_unreadable_means_cannot_verify_and_red(self):
         # token set but without state access: nothing reconciled, run red (no silent green)
-        err = reconcile.ApiError("HTTP 404 on GET repos/perpetua-labs/state/contents", 404)
-        code, lines, api = self.main({"perpetua-labs/state": err})
+        err = reconcile.ApiError("HTTP 404 on GET repos/" + LEDGER + "/contents", 404)
+        code, lines, api = self.main({LEDGER: err})
         self.assertEqual((code, api.calls), (1, []))
-        self.assertIn("error: cannot verify STOP in perpetua-labs/state", lines[0])
+        self.assertIn("error: cannot verify STOP in the ledger repository (HTTP 404 on GET repos/<ledger>/contents)", lines[0])
 
     def test_dot_wake_network_error_means_cannot_verify_and_red(self):
         code, lines, api = self.main({"perpetua-labs/dot-wake": OSError("timed out")})
@@ -1294,7 +1300,7 @@ class StopTests(unittest.TestCase):
     def test_http_exception_in_stop_check_means_cannot_verify(self):
         import http.client
         err = http.client.IncompleteRead(b"")
-        code, lines, api = self.main({"perpetua-labs/state": err})
+        code, lines, api = self.main({LEDGER: err})
         self.assertEqual((code, api.calls), (1, []))
 
     def test_http_exception_on_one_issue_does_not_stop_the_others(self):
@@ -1508,7 +1514,7 @@ class EditWakeTests(unittest.TestCase):
 
     def test_dot_account_match_ignores_case(self):
         posted, _, _, _ = self.run_wake([go_issue(5, "2026-12-21T11:59:00Z")],
-                                        last={5: "Perpetua-GIT"})
+                                        last={5: "Dot-LOGIN"})
         self.assertEqual(posted, [])
 
     def test_unknown_actor_posts_nothing(self):
@@ -1721,7 +1727,7 @@ class EditWakeTests(unittest.TestCase):
 
     def test_stop_means_no_wake(self):
         api = FakeApi([go_issue(5, "2026-12-21T11:59:00Z")],
-                      roots={"perpetua-labs/state": ["STOP"]})
+                      roots={LEDGER: ["STOP"]})
         code = reconcile.main([], out=lambda s: None, make_api=one_repo(api))
         self.assertEqual((code, api.calls), (0, []))
 
@@ -2177,7 +2183,7 @@ class LastChangeAndLedgerTests(unittest.TestCase):
             self.api_with(last_change_answer(issue_value=False)).recent_changes(5)
 
     def test_file_text_decodes_base64_and_names_the_path(self):
-        api = reconcile.HttpApi("perpetua-labs/state", "t")
+        api = reconcile.HttpApi(LEDGER, "t")
         seen = []
 
         def fake_call(method, path, payload=None):
@@ -2185,9 +2191,9 @@ class LastChangeAndLedgerTests(unittest.TestCase):
             return {"encoding": "base64",
                     "content": base64.b64encode(b'{"lock": null}\n').decode()}, ""
         api._call = fake_call
-        self.assertEqual(api.file_text("perpetua-labs/state", reconcile.LEDGER_PATH),
+        self.assertEqual(api.file_text(LEDGER, reconcile.LEDGER_PATH),
                          '{"lock": null}\n')
-        self.assertEqual(seen, [("GET", "repos/perpetua-labs/state/contents/"
+        self.assertEqual(seen, [("GET", "repos/" + LEDGER + "/contents/"
                                  ".credo/process/state.json?ref=main")])
 
     def test_file_text_rejects_non_file_and_non_utf8_answers(self):
@@ -2198,15 +2204,15 @@ class LastChangeAndLedgerTests(unittest.TestCase):
                 reconcile._file_text(answer)
 
     def test_gh_file_text_uses_the_contents_path(self):
-        gh = reconcile.GhApi("perpetua-labs/state")
+        gh = reconcile.GhApi(LEDGER)
         seen = []
 
         def fake_gh(args, payload=None, lines=False):
             seen.append(args)
             return {"encoding": "base64", "content": base64.b64encode(b"{}").decode()}
         gh._gh = fake_gh
-        self.assertEqual(gh.file_text("perpetua-labs/state", reconcile.LEDGER_PATH), "{}")
-        self.assertEqual(seen, [["repos/perpetua-labs/state/contents/"
+        self.assertEqual(gh.file_text(LEDGER, reconcile.LEDGER_PATH), "{}")
+        self.assertEqual(seen, [["repos/" + LEDGER + "/contents/"
                                  ".credo/process/state.json?ref=main"]])
 
     def test_lock_is_held_until_lease_plus_tolerance_like_acquire(self):
@@ -2272,8 +2278,8 @@ class LastChangeAndLedgerTests(unittest.TestCase):
         self.assertEqual(reconcile.WAKE_REPO, "perpetua-labs/dot-wake")
 
     def test_dot_login_is_the_dot_account(self):
-        self.assertEqual(reconcile.DOT_LOGIN, "perpetua-git")
-        self.assertEqual(reconcile.LEDGER_REPO, "perpetua-labs/state")
+        self.assertEqual(reconcile.DOT_LOGIN, DOT)
+        self.assertEqual(reconcile.LEDGER_REPO, LEDGER)
 
 
 HIDDEN = "hidden-zeta"  # invented name of a private repository; must never reach the log
@@ -2338,7 +2344,7 @@ def AGENT_CLARIFY(n):  # noqa: N802 - reads like a constant in the tests
 
 
 class IssueRepositoryTests(unittest.TestCase):
-    """Item 21 stage 2: every issue repository of the org (state README, Terms, repo-list)."""
+    """Item 21 stage 2: every issue repository of the org (ledger README, Terms, repo-list)."""
 
     def test_discover_follows_repo_list(self):
         entries = [repo_entry("Repo-A", 11), repo_entry("noissues", 12, has_issues=False),
@@ -2645,17 +2651,18 @@ class RedactionTests(unittest.TestCase):
 
 
 class LedgerToleranceSyncTests(unittest.TestCase):
-    """LEDGER_LEASE_TOLERANCE equals LEASE_TOLERANCE of state tools/ledger.py (A8-9). Needs a
-    state checkout (PERPETUA_STATE or ../state); without one the test is skipped, unless
-    PERPETUA_STATE_REQUIRED is set (tests.yml on main, 13-audit-9 N4): then it fails."""
+    """LEDGER_LEASE_TOLERANCE equals LEASE_TOLERANCE of the ledger repository's
+    tools/ledger.py (A8-9). Needs a checkout of it (PERPETUA_LEDGER); without one the test is
+    skipped, unless PERPETUA_LEDGER_REQUIRED is set (tests.yml on main, 13-audit-9 N4): then
+    it fails."""
 
     def test_tolerance_equals_the_ledger_lease_tolerance(self):
-        root = os.environ.get("PERPETUA_STATE") or os.path.join(HERE, "..", "..", "state")
+        root = os.environ.get("PERPETUA_LEDGER") or ""
         path = os.path.join(root, "tools", "ledger.py")
-        if not os.path.isfile(path):
-            if os.environ.get("PERPETUA_STATE_REQUIRED"):  # CI on main: no silent skip
-                self.fail("no state checkout at %s" % root)
-            self.skipTest("no state checkout at %s (set PERPETUA_STATE)" % root)
+        if not root or not os.path.isfile(path):
+            if os.environ.get("PERPETUA_LEDGER_REQUIRED"):  # CI on main: no silent skip
+                self.fail("no ledger checkout found (PERPETUA_LEDGER)")
+            self.skipTest("no ledger checkout found (set PERPETUA_LEDGER)")
         with open(path, encoding="utf-8") as fh:
             found = re.search(r"^LEASE_TOLERANCE = dt\.timedelta\(minutes=(\d+)\)",
                               fh.read(), re.MULTILINE)
@@ -2678,18 +2685,18 @@ def shown_sections(names):
 
 class FixtureSyncTests(unittest.TestCase):
     """Fixtures equal what the spec generators produce (drift check). They need a checkout
-    of the spec repository (PERPETUA_LIBRARY or the sibling checkout) and are skipped
-    without one, unless PERPETUA_LIBRARY_REQUIRED is set (tests.yml on main): then they
+    of the spec repository (PERPETUA_SPEC) and are skipped
+    without one, unless PERPETUA_SPEC_REQUIRED is set (tests.yml on main): then they
     fail. The test log is public and the sources are private, so a mismatch names only
     digests and form section names, never source text, paths or the repository name
     (21-coldread-47 M5); the generator inputs are neutral repository names."""
 
     def source(self, *parts):
-        path = os.path.join(LIBRARY_DIR, *parts)
-        if not os.path.isfile(path):
-            if os.environ.get("PERPETUA_LIBRARY_REQUIRED"):  # CI on main: no silent skip
-                self.fail("no spec checkout found (PERPETUA_LIBRARY)")
-            self.skipTest("no spec checkout found (set PERPETUA_LIBRARY)")
+        path = os.path.join(SPEC_DIR, *parts)
+        if not SPEC_DIR or not os.path.isfile(path):
+            if os.environ.get("PERPETUA_SPEC_REQUIRED"):  # CI on main: no silent skip
+                self.fail("no spec checkout found (PERPETUA_SPEC)")
+            self.skipTest("no spec checkout found (set PERPETUA_SPEC)")
         return path
 
     def assert_same_text(self, fixture_text, generated, what):
@@ -3081,8 +3088,8 @@ class PassRecordTests(unittest.TestCase):
                                       wake=wake, clock=self.clock())
             self.assertEqual(code, 0, stopped)
             self.assert_not_written(wake, lines)
-            self.assertIn("stopped: STOP file present in %s, no pass record written" % stopped,
-                          lines)
+            self.assertIn("stopped: STOP file present in %s, no pass record written"
+                          % reconcile.repo_label(stopped), lines)
 
     def test_unverifiable_stop_before_the_write_turns_the_run_red(self):
         class LateFail(WakeApi):
@@ -3337,16 +3344,103 @@ class ParallelPassTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn(("events", 3), api.calls)
 
-    def test_no_workflow_sets_owner_logins(self):
-        # The dot's verified issue read takes the owner logins from the default of OWNER_LOGINS in
-        # the reconciler's source; a workflow that set the variable would make the reconciler judge
-        # with another list than the dot (cold read 132 m4).
+    def test_workflows_take_accounts_and_private_repositories_from_variables_only(self):
+        # This repository is public: the owner logins, the dot's account and the private
+        # repositories come from repository variables; a workflow sets them only as
+        # `NAME: ${{ vars.NAME }}`, never as a literal (item 23 Q63).
         flows = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows")
         names = sorted(n for n in os.listdir(flows) if n.endswith((".yml", ".yaml")))
         self.assertTrue(names)
+        seen = {}
         for name in names:
             with open(os.path.join(flows, name), encoding="utf-8") as fh:
-                self.assertNotIn("OWNER_LOGINS", fh.read(), name)
+                for line in fh:
+                    m = re.match(r"\s*(OWNER_LOGINS|DOT_LOGIN|LEDGER_REPO|SPEC_REPO):\s*(.*?)\s*$",
+                                 line)
+                    if m:
+                        self.assertEqual(m.group(2), "${{ vars.%s }}" % m.group(1), (name, line))
+                        seen.setdefault(name, set()).add(m.group(1))
+        self.assertEqual(seen.get("reconcile.yml"), {"OWNER_LOGINS", "DOT_LOGIN", "LEDGER_REPO"})
+        self.assertEqual(seen.get("wake.yml"), {"LEDGER_REPO"})
+        self.assertEqual(seen.get("tests.yml"), {"SPEC_REPO", "LEDGER_REPO"})
+
+
+class RepositoryVariableTests(unittest.TestCase):
+    """Item 23 Q63: OWNER_LOGINS, DOT_LOGIN and LEDGER_REPO come from the environment only
+    (repository variables), and each one missing fails closed with one error line, never a
+    silent green and never a destructive pass."""
+
+    HERE = os.path.dirname(os.path.abspath(__file__))
+
+    def fresh(self, env):
+        """A separate copy of reconcile.py imported under env alone."""
+        spec = importlib.util.spec_from_file_location(
+            "reconcile_fresh", os.path.join(self.HERE, "reconcile.py"))
+        module = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(os.environ, env, clear=True):
+            spec.loader.exec_module(module)
+        return module
+
+    def test_no_default_login_or_repository_without_the_environment(self):
+        module = self.fresh({})
+        self.assertEqual((module.OWNER_LOGINS, module.DOT_LOGIN, module.LEDGER_REPO), ((), "", ""))
+        self.assertFalse(module.is_owner("anyone"))
+        self.assertFalse(module.is_dot("anyone"))
+        self.assertFalse(module.is_dot(""))
+        module = self.fresh({"OWNER_LOGINS": " a-one , B-Two ,", "DOT_LOGIN": " Dot-X ",
+                             "LEDGER_REPO": " perpetua-labs/ledger-x "})
+        self.assertEqual(module.OWNER_LOGINS, ("a-one", "B-Two"))
+        self.assertEqual(module.DOT_LOGIN, "dot-x")
+        self.assertTrue(module.is_dot("DOT-x"))
+        self.assertTrue(module.is_owner("b-two"))
+        self.assertEqual(module.STOP_REPOS, ("perpetua-labs/dot-wake", "perpetua-labs/ledger-x"))
+
+    def test_missing_or_bad_ledger_repository_runs_nothing_and_is_red(self):
+        for value in ("", "ledger-x", "other-org/ledger-x", "perpetua-labs/", "perpetua-labs/a/b",
+                      "perpetua-labs/..", "Perpetua-Labs/Dot-Wake"):
+            with self.subTest(value=value), mock.patch.object(reconcile, "LEDGER_REPO", value):
+                api = FakeApi(StopTests.AGENT())
+                lines = []
+                code = reconcile.main([], out=lines.append, make_api=one_repo(api))
+                self.assertEqual((code, api.calls), (1, []))
+                self.assertEqual(len(lines), 1, lines)
+                self.assertTrue(lines[0].startswith("error: repository variable LEDGER_REPO "), lines)
+                self.assertTrue(lines[0].endswith(", cannot verify STOP, nothing reconciled"), lines)
+
+    def test_missing_owner_logins_changes_no_label_and_writes_no_record(self):
+        agent = body(created_by="agent", type_="bug")
+        owner_go = body(created_by="owner", type_="bug")
+        api = FakeApi([issue(1, ["clarify", "bug"], text=agent),
+                       issue(2, ["go", "bug"], text=owner_go)])
+        lines = []
+        with mock.patch.object(reconcile, "OWNER_LOGINS", ()):
+            code = reconcile.main([], out=lines.append, make_api=one_repo(api))
+        self.assertEqual(code, 1)
+        self.assertEqual([c for c in api.calls if c[0] in ("add", "remove", "comment")], [])
+        self.assertIn("error: repository variable OWNER_LOGINS not set, no owner login known: no "
+                      "label changed, no pass record written", lines)
+        self.assertTrue(any(line.startswith("wake: ") for line in lines), lines)  # the wake still runs
+        self.assertIn("errors=1", lines[-1])
+
+    def test_missing_dot_login_gives_no_edit_wake_and_is_red(self):
+        api = FakeApi([go_issue(5, "2026-12-21T11:59:00Z")], last={5: "someone"})
+        wake = WakeApi((comment("bot", "2026-12-21T11:00:00Z"),))
+        lines = []
+        with mock.patch.object(reconcile, "DOT_LOGIN", ""):
+            _, errors = reconcile.run(api, out=lines.append, wake_api=wake, now=NOW)
+        self.assertEqual(errors, 1)
+        self.assertEqual([c for c in wake.calls if c[0] == "comment"], [])
+        self.assertIn("wake: error: repository variable DOT_LOGIN not set, no edit wake", lines)
+        with mock.patch.object(reconcile, "DOT_LOGIN", ""):
+            self.assertFalse(reconcile.lifted_by_agent(
+                issue(9, [], text=body(created_by="agent"), author=""), {"Created by": "agent"}))
+
+    def test_the_ledger_repository_never_reaches_the_log(self):
+        self.assertEqual(reconcile.repo_label(LEDGER.upper()), "the ledger repository")
+        self.assertEqual(reconcile.repo_label("perpetua-labs/dot-wake"), "perpetua-labs/dot-wake")
+        self.assertEqual(reconcile.public_text("x repos/%s/y" % LEDGER.upper()), "x repos/<ledger>/y")
+        api = reconcile.HttpApi(LEDGER, "t", reconcile.LEDGER_LOG_NAME)
+        self.assertNotIn(LEDGER.rpartition("/")[2], api._where("repos/%s/contents/STOP" % LEDGER))
 
 
 class PassBranchApiTests(unittest.TestCase):

@@ -25,14 +25,14 @@ case "$*" in
   *"-X PUT"*) echo "PUT" >> "$log"; echo '{}'; exit 0 ;;
 esac
 case "$path" in
-  "repos/perpetua-labs/state/contents?ref=main")
+  "repos/perpetua-labs/ledger-repo/contents?ref=main")
     st="${FAKE_STATE_ROOT:-200}"
     case "$st" in
       200) echo '[{"name":"README.md"}]'; exit 0 ;;
-      404) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
-      *) echo 'gh: Server Error (HTTP 500)' >&2; exit 1 ;;
+      404) echo "gh: Not Found (HTTP 404) $path" >&2; exit 1 ;;
+      *) echo "gh: Server Error (HTTP 500) $path" >&2; exit 1 ;;
     esac ;;
-  repos/perpetua-labs/state/contents/STOP)
+  repos/perpetua-labs/ledger-repo/contents/STOP)
     st="$FAKE_STATE"; echo "STATE_READ token=${GH_TOKEN}" >> "$log" ;;
   */contents/STOP) st="$FAKE_DOT" ;;
   */contents/state/last-wake.json)
@@ -46,8 +46,8 @@ case "$path" in
 esac
 case "$st" in
   200) echo '{"name":"STOP"}'; exit 0 ;;
-  404) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
-  *) echo 'gh: Server Error (HTTP 500)' >&2; exit 1 ;;
+  404) echo "gh: Not Found (HTTP 404) $path" >&2; exit 1 ;;
+  *) echo "gh: Server Error (HTTP 500) $path" >&2; exit 1 ;;
 esac
 """
 
@@ -93,12 +93,13 @@ class WakeStopTests(unittest.TestCase):
         self.log = os.path.join(self.tmp, "log.txt")
         self.path = bindir + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
 
-    def run_case(self, event, dot, state, token="lib-token", state_root="200", last=""):
+    def run_case(self, event, dot, state, token="lib-token", state_root="200", last="",
+                 ledger="perpetua-labs/ledger-repo"):
         open(self.log, "w").close()
         env = {
             "PATH": self.path, "FAKE_LOG": self.log, "FAKE_DOT": dot, "FAKE_STATE": state,
             "FAKE_STATE_ROOT": state_root, "FAKE_LAST": last,
-            "REPO": "perpetua-labs/dot-wake", "STATE_REPO": "perpetua-labs/state",
+            "REPO": "perpetua-labs/dot-wake", "LEDGER_REPO": ledger,
             "STATE_PATH": "state/last-wake.json", "WAKE_INTERVAL_MIN": "30",
             "WAKE_PR": "1", "EVENT": event,
             "GH_TOKEN": "workflow-token", "LIBRARY_TOKEN": token,
@@ -113,12 +114,12 @@ class WakeStopTests(unittest.TestCase):
         self.assertNotIn("COMMENT", calls)
         self.assertNotIn("PUT", calls)
 
-    def test_stop_in_state_stops_schedule(self):
+    def test_stop_in_ledger_stops_schedule(self):
         rc, out, calls = self.run_case("schedule", "404", "200")
         self.assertEqual(rc, 0)
         self.assertIn("stopped", out)
         self.assert_no_wake(calls)
-        self.assertIn("STATE_READ token=lib-token", calls)  # state read with LIBRARY_TOKEN
+        self.assertIn("STATE_READ token=lib-token", calls)  # ledger read with LIBRARY_TOKEN
 
     def test_stop_in_dot_wake_stops_schedule(self):
         rc, out, calls = self.run_case("schedule", "200", "404")
@@ -148,8 +149,27 @@ class WakeStopTests(unittest.TestCase):
             self.assertIn("cannot verify STOP", out)
             self.assert_no_wake(calls)
 
+    def test_missing_or_bad_ledger_variable_fails_closed(self):
+        # item 23 Q63: the ledger repository is the repository variable LEDGER_REPO; unset,
+        # malformed or naming dot-wake itself it is an unreadable STOP (no wake, red)
+        for ledger in ("", "ledger-repo", "other-org/ledger-repo", "perpetua-labs/a b",
+                       "Perpetua-Labs/Dot-Wake"):
+            rc, out, calls = self.run_case("schedule", "404", "404", ledger=ledger)
+            self.assertEqual(rc, 1, ledger)
+            self.assertIn("cannot verify STOP", out)
+            self.assertIn("repository variable LEDGER_REPO not set or not perpetua-labs/NAME", out)
+            self.assert_no_wake(calls)
+
+    def test_the_log_never_names_the_ledger_repository(self):
+        # the log is public: gh errors carry the path, the step writes <ledger> instead
+        for state, root in (("500", "200"), ("404", "500"), ("404", "404"), ("200", "200")):
+            rc, out, calls = self.run_case("schedule", "404", state, state_root=root)
+            self.assertNotIn("ledger-repo", out, (state, root))
+        rc, out, calls = self.run_case("schedule", "404", "500")
+        self.assertIn("repos/<ledger>/contents/STOP", out)
+
     def test_404_without_proven_access_fails_closed(self):
-        # 13-audit-5 A5-1: private state answers 404 when the token lost access;
+        # 13-audit-5 A5-1: the private ledger repository answers 404 when the token lost access;
         # without the root listing as proof that 404 must not count as "no STOP"
         for root in ("404", "500"):
             rc, out, calls = self.run_case("schedule", "404", "404", state_root=root)

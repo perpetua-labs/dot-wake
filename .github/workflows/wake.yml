@@ -20,10 +20,13 @@
 # A pending manual run can be replaced the same way; a replacing scheduled run then sees the
 # wake that just ran and does not wake, so that manual request is dropped.
 #
-# Not-Aus: while a STOP file exists in dot-wake or in state (set by kill-switch.yml in either
-# repository), schedule and manual wakes post no comment and log "stopped". state is read
-# with LIBRARY_TOKEN (Contents read, same secret as reconcile.yml); a root listing of state
-# proves read access before a 404 counts as "no STOP" (otherwise fail closed, owner V6).
+# Not-Aus: while a STOP file exists in dot-wake or in the ledger repository (set by
+# kill-switch.yml in either repository), schedule and manual wakes post no comment and log
+# "stopped". The ledger repository is the repository variable LEDGER_REPO (perpetua-labs/NAME;
+# a variable, so this public repository never names it, and the log calls it "ledger
+# repository"); unset, it fails closed like an unreadable STOP. It is read with LIBRARY_TOKEN
+# (Contents read, same secret as reconcile.yml); a root listing of it proves read access
+# before a 404 counts as "no STOP" (otherwise fail closed, owner V6).
 # PR comments are recorded as before. Probe test: tools/test_wake_stop.py (stubbed gh).
 name: wake
 # schedule re-registered 2026-12-20 after the visibility change
@@ -54,7 +57,7 @@ env:
   WAKE_PR: "1"
   WAKE_INTERVAL_MIN: "30"
   STATE_PATH: state/last-wake.json
-  STATE_REPO: perpetua-labs/state
+  LEDGER_REPO: ${{ vars.LEDGER_REPO }}
 
 jobs:
   wake:
@@ -79,9 +82,11 @@ jobs:
           now=$(date -u +%s)
           now_iso=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
-          # Not-Aus: a STOP file in dot-wake or in state blocks schedule and manual wakes.
-          # An unreadable STOP status (also a missing LIBRARY_TOKEN) fails closed for those;
-          # PR comments are never blocked here.
+          # Not-Aus: a STOP file in dot-wake or in the ledger repository blocks schedule and
+          # manual wakes. An unreadable STOP status (also a missing LIBRARY_TOKEN or an unset
+          # or malformed LEDGER_REPO) fails closed for those; PR comments are never blocked here.
+          # The log names the ledger repository by its role only (public log): gh output has
+          # its full name replaced by <ledger>.
           stopped=false
           unreadable=""
           if out=$(gh api "repos/$REPO/contents/STOP" 2>&1); then
@@ -89,19 +94,24 @@ jobs:
           elif ! grep -q 'HTTP 404' <<<"$out"; then
             unreadable="$REPO: $out"
           fi
-          # state is private: a 404 also means "no access", so the root listing must prove
-          # read access first (as stop_check in tools/reconcile.py); only then 404 = no STOP.
-          if [ -z "$LIBRARY_TOKEN" ]; then
-            unreadable="${unreadable:+$unreadable; }$STATE_REPO: LIBRARY_TOKEN not set"
-          elif ! out=$(GH_TOKEN="$LIBRARY_TOKEN" gh api "repos/$STATE_REPO/contents?ref=main" 2>&1); then
-            unreadable="${unreadable:+$unreadable; }$STATE_REPO: no read access proven: $out"
-          elif out=$(GH_TOKEN="$LIBRARY_TOKEN" gh api "repos/$STATE_REPO/contents/STOP" 2>&1); then
+          # The ledger repository is private: a 404 also means "no access", so the root listing
+          # must prove read access first (as stop_check in tools/reconcile.py); only then
+          # 404 = no STOP.
+          ledger="ledger repository"
+          LEDGER_REPO="${LEDGER_REPO:-}"
+          if ! [[ "$LEDGER_REPO" =~ ^perpetua-labs/[A-Za-z0-9._-]+$ ]] || [ "${LEDGER_REPO,,}" = "${REPO,,}" ]; then
+            unreadable="${unreadable:+$unreadable; }$ledger: repository variable LEDGER_REPO not set or not perpetua-labs/NAME"
+          elif [ -z "$LIBRARY_TOKEN" ]; then
+            unreadable="${unreadable:+$unreadable; }$ledger: LIBRARY_TOKEN not set"
+          elif ! out=$(GH_TOKEN="$LIBRARY_TOKEN" gh api "repos/$LEDGER_REPO/contents?ref=main" 2>&1); then
+            unreadable="${unreadable:+$unreadable; }$ledger: no read access proven: ${out//"$LEDGER_REPO"/<ledger>}"
+          elif out=$(GH_TOKEN="$LIBRARY_TOKEN" gh api "repos/$LEDGER_REPO/contents/STOP" 2>&1); then
             stopped=true
           elif ! grep -q 'HTTP 404' <<<"$out"; then
-            unreadable="${unreadable:+$unreadable; }$STATE_REPO: $out"
+            unreadable="${unreadable:+$unreadable; }$ledger: ${out//"$LEDGER_REPO"/<ledger>}"
           fi
           if [ "$stopped" = true ] && [ "$EVENT" != "issue_comment" ]; then
-            echo "stopped: STOP file present in dot-wake or state, no wake comment posted"
+            echo "stopped: STOP file present in dot-wake or the ledger repository, no wake comment posted"
             exit 0
           fi
           if [ -n "$unreadable" ] && [ "$EVENT" != "issue_comment" ]; then
