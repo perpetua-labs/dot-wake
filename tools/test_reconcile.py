@@ -1729,6 +1729,94 @@ class EditWakeTests(unittest.TestCase):
         self.assertEqual(posted, [("comment", 1, "wake")])
         self.assertIn("wake: go issue #5 changed by another account since the last wake", lines)
 
+    # 13-audit-10 R1: a full window of one kind after the reference may hide an older owner
+    # change, so it wakes fail-safe; a full window that reaches back past the reference does not
+
+    def dot_window(self, edge):
+        return [(edge, reconcile.WINDOW_FULL), ("2026-12-21T11:40:00Z", reconcile.DOT_LOGIN)]
+
+    def test_full_window_after_the_reference_wakes_fail_safe(self):
+        posted, lines, errors, wake = self.run_wake(
+            [go_issue(5, "2026-12-21T11:40:00Z")], [comment("bot", "2026-12-21T11:00:00Z")],
+            last={5: self.dot_window("2026-12-21T11:10:00Z")})
+        self.assertEqual((posted, errors), ([("comment", 1, "wake")], 0))
+        self.assertIn("wake: go issue #5, 50 or more changes of one kind since the last wake, "
+                      "older ones unread, wake (fail-safe)", lines)
+        self.assertEqual(len(wake.puts), 1)  # recorded like any edit wake
+
+    def test_full_window_reaching_past_the_reference_does_not_wake(self):
+        posted, lines, _, _ = self.run_wake(
+            [go_issue(5, "2026-12-21T11:40:00Z")], [comment("bot", "2026-12-21T11:00:00Z")],
+            last={5: self.dot_window("2026-12-21T10:50:00Z")})
+        self.assertEqual(posted, [])
+        self.assertIn("wake: every change since the last wake was made by the dot's account, "
+                      "no wake", lines)
+
+    def run_graphql_window(self, edits):
+        """wake_step with the candidate's changes read through _recent_changes from a GraphQL
+        answer (reference: the PR #1 comment at 11:00)."""
+        answer = last_change_answer(edits=edits)
+
+        class Graphql(FakeApi):
+            def recent_changes(self, number):
+                return reconcile._recent_changes(lambda payload: answer, "perpetua-labs/repo-a",
+                                                 number)
+
+        issues = [go_issue(5, "2026-12-21T11:50:00Z")]
+        wake = WakeApi([comment("bot", "2026-12-21T11:00:00Z")])
+        lines = []
+        woke = reconcile.wake_step(Graphql(issues), wake, issues, False, lines.append, NOW)
+        return woke, lines, [c for c in wake.calls if c[0] == "comment"]
+
+    def test_full_graphql_window_of_dot_edits_after_the_reference_wakes(self):
+        edits = [{"editedAt": "2026-12-21T11:%02d:00Z" % (10 + k % 40),
+                  "editor": {"login": reconcile.DOT_LOGIN}}
+                 for k in range(reconcile.RECENT_CHANGES)]
+        woke, lines, posted = self.run_graphql_window(edits)
+        self.assertEqual((woke, posted), (True, [("comment", 1, "wake")]))
+        self.assertIn("wake: go issue #5, 50 or more changes of one kind since the last wake, "
+                      "older ones unread, wake (fail-safe)", lines)
+
+    def test_full_graphql_window_reaching_past_the_reference_does_not_wake(self):
+        edits = [{"editedAt": "2026-12-21T10:%02d:00Z" % (10 + k), "editor":
+                  {"login": reconcile.DOT_LOGIN}} for k in range(reconcile.RECENT_CHANGES - 1)]
+        edits.append({"editedAt": "2026-12-21T11:40:00Z", "editor": {"login": reconcile.DOT_LOGIN}})
+        woke, _, posted = self.run_graphql_window(edits)
+        self.assertEqual((woke, posted), (False, []))
+
+    def test_full_graphql_window_without_times_wakes(self):
+        # WINDOW_EDGE_UNKNOWN lies after any reference, so the full window wakes fail-safe
+        edits = [{"editedAt": None, "editor": {"login": reconcile.DOT_LOGIN}}] * \
+            reconcile.RECENT_CHANGES
+        woke, _, posted = self.run_graphql_window(edits)
+        self.assertEqual((woke, posted), (True, [("comment", 1, "wake")]))
+
+    def test_full_window_in_a_dry_run_only_plans(self):
+        posted, lines, _, wake = self.run_wake(
+            [go_issue(5, "2026-12-21T11:40:00Z")], [comment("bot", "2026-12-21T11:00:00Z")],
+            last={5: self.dot_window("2026-12-21T11:10:00Z")}, dry_run=True)
+        self.assertEqual((posted, wake.puts), ([], []))
+        self.assertIn("wake: plan comment on PR #1 (dry-run)", lines)
+
+    # 13-audit-10 R2: a failed edit-wake write alone wakes no second time, because the posted
+    # wake comment on PR #1 is itself a mark; only when that comment is gone too does a run
+    # wake again (covered by the vanishing-comment test above)
+
+    def test_failed_edit_wake_write_with_comment_kept_wakes_once(self):
+        issues = [go_issue(42, "2026-12-21T11:30:00Z")]
+        api = FakeApi(issues, ledger={"lock": None, "runs": []}, last={42: HUMAN})
+        pr, posted, put_tries = [comment("bot", "2026-12-21T10:00:00Z")], [], []
+        for k in range(3):
+            wake = WakeApi(pr, fail_put=reconcile.ApiError("HTTP 409 on PUT x", 409))
+            now = "2026-12-21T12:%02d:00Z" % (k * 10)
+            woke = reconcile.wake_step(api, wake, issues, False, lambda s: None, now)
+            put_tries.append(len([c for c in wake.calls if c[0] == "put"]))
+            if woke:
+                posted.append(now)
+                pr = pr + [comment("bot", now, cid=k + 2)]  # the wake comment stays
+        self.assertEqual(posted, ["2026-12-21T12:00:00Z"])
+        self.assertEqual(put_tries, [1, 0, 0])  # the wake tried its write; no run tried again
+
     def test_human_change_before_the_reference_does_not_count(self):
         posted, lines, _, _ = self.run_wake(
             [go_issue(5, "2026-12-21T11:40:00Z")], [comment("bot", "2026-12-21T11:00:00Z")],
@@ -1913,6 +2001,36 @@ class LastChangeAndLedgerTests(unittest.TestCase):
         api.recent_changes(5)
         self.assertEqual(self.payloads[0]["variables"],
                          {"owner": "perpetua-labs", "name": "repo-a", "number": 5})
+
+    def test_full_window_adds_its_oldest_time_as_edge(self):
+        n = reconcile.RECENT_CHANGES
+        edits = [{"editedAt": "2026-12-21T11:%02d:00Z" % (k % 60), "editor": {"login": "x"}}
+                 for k in range(n)]
+        changes = self.api_with(last_change_answer(edits=edits)).recent_changes(5)
+        self.assertEqual(len(changes), n + 1)
+        self.assertIn(("2026-12-21T11:00:00Z", reconcile.WINDOW_FULL), changes)
+
+    def test_full_label_window_adds_an_edge_too(self):
+        n = reconcile.RECENT_CHANGES
+        timeline = [label_event("2026-12-21T10:%02d:00Z" % (k + 5), HUMAN) for k in range(n)]
+        changes = self.api_with(last_change_answer(timeline=timeline)).recent_changes(5)
+        self.assertEqual([c for c in changes if c[1] == reconcile.WINDOW_FULL],
+                         [("2026-12-21T10:05:00Z", reconcile.WINDOW_FULL)])
+
+    def test_window_below_the_bound_adds_no_edge(self):
+        n = reconcile.RECENT_CHANGES - 1
+        timeline = [label_event("2026-12-21T10:%02d:00Z" % k, HUMAN) for k in range(n)]
+        changes = self.api_with(last_change_answer(timeline=timeline)).recent_changes(5)
+        self.assertEqual(len(changes), n)
+        self.assertNotIn(reconcile.WINDOW_FULL, [login for _, login in changes])
+
+    def test_full_window_without_times_gets_an_edge_after_any_reference(self):
+        edits = [{"editedAt": None, "editor": {"login": HUMAN}}] * reconcile.RECENT_CHANGES
+        changes = self.api_with(last_change_answer(edits=edits)).recent_changes(5)
+        self.assertEqual(changes, [(reconcile.WINDOW_EDGE_UNKNOWN, reconcile.WINDOW_FULL)])
+
+    def test_window_full_is_no_github_login(self):
+        self.assertIn("<", reconcile.WINDOW_FULL)  # GitHub logins hold only [A-Za-z0-9-]
 
     def test_no_change_gives_an_empty_list(self):
         self.assertEqual(self.api_with(last_change_answer()).recent_changes(5), [])

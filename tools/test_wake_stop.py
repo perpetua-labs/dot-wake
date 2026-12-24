@@ -6,6 +6,7 @@ every wake comment and state write. Needs bash, jq and base64 (present on the Gi
 runner). Run: python3 -m unittest discover -s tools -v
 """
 
+import datetime
 import os
 import shutil
 import subprocess
@@ -34,7 +35,12 @@ case "$path" in
   repos/perpetua-labs/state/contents/STOP)
     st="$FAKE_STATE"; echo "STATE_READ token=${GH_TOKEN}" >> "$log" ;;
   */contents/STOP) st="$FAKE_DOT" ;;
-  */contents/state/last-wake.json) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
+  */contents/state/last-wake.json)
+    if [ -n "$FAKE_LAST" ]; then
+      body=$(printf '{"last_wake":"%s","source":"schedule","count":5}\n' "$FAKE_LAST" | base64 -w0)
+      printf '{"sha":"abc","content":"%s"}\n' "$body"; exit 0
+    fi
+    echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;;
   */issues/1/comments) echo "COMMENT" >> "$log"; echo '{}'; exit 0 ;;
   *) echo 'unexpected call' >&2; exit 2 ;;
 esac
@@ -87,14 +93,14 @@ class WakeStopTests(unittest.TestCase):
         self.log = os.path.join(self.tmp, "log.txt")
         self.path = bindir + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
 
-    def run_case(self, event, dot, state, token="lib-token", state_root="200"):
+    def run_case(self, event, dot, state, token="lib-token", state_root="200", last=""):
         open(self.log, "w").close()
         env = {
             "PATH": self.path, "FAKE_LOG": self.log, "FAKE_DOT": dot, "FAKE_STATE": state,
-            "FAKE_STATE_ROOT": state_root,
+            "FAKE_STATE_ROOT": state_root, "FAKE_LAST": last,
             "REPO": "perpetua-labs/dot-wake", "STATE_REPO": "perpetua-labs/state",
             "STATE_PATH": "state/last-wake.json", "WAKE_INTERVAL_MIN": "30",
-            "WAKE_PR": "1", "EVENT": event, "FORCE": "false",
+            "WAKE_PR": "1", "EVENT": event,
             "GH_TOKEN": "workflow-token", "LIBRARY_TOKEN": token,
         }
         res = subprocess.run(["bash", self.script], env=env, capture_output=True,
@@ -150,6 +156,37 @@ class WakeStopTests(unittest.TestCase):
             self.assertEqual(rc, 1, root)
             self.assertIn("no read access proven", out)
             self.assert_no_wake(calls)
+
+    # Owner rule "manual wakes ... at any time" (#16 entry 141): only the schedule waits for
+    # the 30-minute interval; workflow_dispatch wakes even right after another wake.
+
+    def recent(self, minutes):
+        when = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(minutes=minutes)
+        return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def test_schedule_within_interval_does_not_wake(self):
+        rc, out, calls = self.run_case("schedule", "404", "404", last=self.recent(5))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("not due (interval 30 min)", out)
+        self.assert_no_wake(calls)
+
+    def test_schedule_after_interval_wakes(self):
+        rc, out, calls = self.run_case("schedule", "404", "404", last=self.recent(40))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual((calls.count("COMMENT"), calls.count("PUT")), (1, 1))
+
+    def test_manual_dispatch_within_interval_wakes(self):
+        rc, out, calls = self.run_case("workflow_dispatch", "404", "404", last=self.recent(1))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("not due", out)
+        self.assertIn("wake comment posted", out)
+        self.assertEqual((calls.count("COMMENT"), calls.count("PUT")), (1, 1))
+
+    def test_manual_dispatch_still_honours_stop(self):
+        rc, out, calls = self.run_case("workflow_dispatch", "200", "404", last=self.recent(1))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("stopped", out)
+        self.assert_no_wake(calls)
 
     def test_pr_comment_is_recorded_despite_stop_or_unreadable(self):
         for dot, state in (("404", "200"), ("500", "404")):

@@ -1,11 +1,24 @@
-# Wakes perpetua-labs-dot by commenting "wake" on PR #1, but only when the last wake
-# (from anyone: this workflow or the credo bridge) is at least WAKE_INTERVAL_MIN ago.
-# Every recorded wake updates state/last-wake.json (timestamp + counter); that commit
-# also keeps the repository active so GitHub never disables the schedule.
+# Wakes the dot by commenting "wake" on PR #1. A scheduled run wakes only when
+# the last wake (from anyone: this workflow or the credo bridge) is at least
+# WAKE_INTERVAL_MIN ago; a manual run (workflow_dispatch) wakes at any time (owner rule:
+# manual wakes work at any time) unless STOP is set or cannot be read (Not-Aus below).
+# The input force is kept for callers that still pass it; it changes nothing.
+# Every recorded wake updates state/last-wake.json (UTC timestamp + counter); that
+# commit also keeps the repository active so GitHub never disables the schedule.
 #
-# The repository is public, so runner minutes are free and the check runs every 10 min.
+# The repository is public, so runner minutes are free and the check runs every 10 min;
+# the minute-17 slot runs in addition (harmless, the interval applies to it too).
 # Safety net: should the repository ever become private again, only the hourly
-# schedule (minute 17) runs, about 720 of the 2,000 free minutes a month.
+# schedule (minute 17) runs, about 720 of the 2,000 free minutes a month. That private
+# branch has never run (untested).
+#
+# Order and concurrency (accepted): the wake comment is posted before the state write, so a
+# failed write can let the next scheduled run wake once more (a spare wake, never a lost one).
+# Runs share the concurrency group wake without cancelling the running one; GitHub keeps at
+# most one pending run per group and cancels an older pending one, so a burst of PR #1
+# comments may record fewer wakes than comments (the comments themselves are unaffected).
+# A pending manual run can be replaced the same way; a replacing scheduled run then sees the
+# wake that just ran and does not wake, so that manual request is dropped.
 #
 # Not-Aus: while a STOP file exists in dot-wake or in state (set by kill-switch.yml in either
 # repository), schedule and manual wakes post no comment and log "stopped". state is read
@@ -24,7 +37,7 @@ on:
   workflow_dispatch:
     inputs:
       force:
-        description: "Wake now, ignoring the interval"
+        description: "No effect (a manual run always wakes); kept for older callers"
         type: boolean
         default: false
 
@@ -59,7 +72,6 @@ jobs:
       LIBRARY_TOKEN: ${{ secrets.LIBRARY_TOKEN }}
       REPO: ${{ github.repository }}
       EVENT: ${{ github.event_name }}
-      FORCE: ${{ inputs.force }}
     steps:
       - name: Wake if due and record it
         run: |
@@ -109,9 +121,10 @@ jobs:
           age_min=$(( (now - $(date -u -d "$last" +%s)) / 60 ))
           echo "last wake: $last ($age_min min ago), count: $count"
 
+          # Only the schedule waits for the interval; a manual run wakes at any time.
           source="comment"
           if [ "$EVENT" != "issue_comment" ]; then
-            if [ "$FORCE" != "true" ] && [ "$age_min" -lt "$WAKE_INTERVAL_MIN" ]; then
+            if [ "$EVENT" = "schedule" ] && [ "$age_min" -lt "$WAKE_INTERVAL_MIN" ]; then
               echo "not due (interval $WAKE_INTERVAL_MIN min)"; exit 0
             fi
             gh api "repos/$REPO/issues/$WAKE_PR/comments" -f body=wake >/dev/null

@@ -563,8 +563,14 @@ def _edit_nodes(graphql, repo, number):
 # Recent changes of one issue (owner Q50 part 2, A8-2, 13-audit-9 N2): the newest
 # RECENT_CHANGES body edits and the newest RECENT_CHANGES label changes, one GraphQL call per
 # issue (bounded cost). Comments, close, reopen and title changes are not asked for: they never
-# wake. More than RECENT_CHANGES changes of one kind since the last wake: only the newest are read.
+# wake. RECENT_CHANGES or more changes of one kind since the last wake: only the newest are read.
+# A full window (RECENT_CHANGES entries of one kind) adds the entry (oldest time of that kind,
+# WINDOW_FULL); when that time lies after the reference, older changes since the reference may
+# be unread, and wake_step wakes fail-safe (13-audit-10 R1). WINDOW_FULL is no GitHub login
+# (logins hold no "<"), so it never matches an account.
 RECENT_CHANGES = 50
+WINDOW_FULL = "<window full>"
+WINDOW_EDGE_UNKNOWN = "9999-12-31T23:59:59Z"  # a full window whose nodes carry no time
 RECENT_CHANGES_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) {"
     " repository(owner: $owner, name: $name) { issue(number: $number) {"
@@ -587,11 +593,19 @@ def _recent_changes(graphql, repo, number):
     if not isinstance(issue, dict):
         raise ApiError("GraphQL answer without issue %d" % number)
     entries = []
-    for node in (issue.get("userContentEdits") or {}).get("nodes") or []:
-        entries.append((node.get("editedAt"), (node.get("editor") or {}).get("login")))
-    for node in (issue.get("timelineItems") or {}).get("nodes") or []:
-        entries.append((node.get("createdAt"), (node.get("actor") or {}).get("login")))
-    return [(when, login) for when, login in entries if when]
+    for field, time_key, actor_key in (("userContentEdits", "editedAt", "editor"),
+                                       ("timelineItems", "createdAt", "actor")):
+        nodes = (issue.get(field) or {}).get("nodes") or []
+        kind = [(node.get(time_key), (node.get(actor_key) or {}).get("login"))
+                for node in nodes]
+        kind = [(when, login) for when, login in kind if when]
+        entries.extend(kind)
+        if len(nodes) >= RECENT_CHANGES:
+            # the oldest known time; a node without a time can only make the true edge older,
+            # so this edge errs towards a wake. No time at all: an edge after any reference.
+            oldest = min((when for when, _ in kind), key=_utc, default=WINDOW_EDGE_UNKNOWN)
+            entries.append((oldest, WINDOW_FULL))
+    return entries
 
 
 def _file_text(answer):
@@ -1214,8 +1228,14 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
                  if _utc(when) > _utc(reference)]  # comments, close, title: not in the list
         if not since:
             continue
-        if any(login is not None and login.lower() != DOT_LOGIN for login in since):
-            out("wake: go issue %s changed by another account since the last wake" % key)
+        other = any(login is not None and login != WINDOW_FULL and login.lower() != DOT_LOGIN
+                    for login in since)
+        if other or WINDOW_FULL in since:
+            if other:
+                out("wake: go issue %s changed by another account since the last wake" % key)
+            else:  # 13-audit-10 R1: a full window may hide an older change by another account
+                out("wake: go issue %s, %d or more changes of one kind since the last wake, "
+                    "older ones unread, wake (fail-safe)" % (key, RECENT_CHANGES))
             if dry_run:
                 out("wake: plan comment on PR #%d (dry-run)" % WAKE_PR)
                 return True
