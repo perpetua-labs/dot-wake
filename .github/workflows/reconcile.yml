@@ -15,7 +15,7 @@
 # nothing and ends red (the secret is set but lacks a permission: a setup fault, never a
 # silent green).
 #
-# Repository variables (Settings, Secrets and variables, Actions, Variables), so that this
+# Repository secrets (Settings, Secrets and variables, Actions, Secrets), so that this
 # public repository names no login and no private repository: OWNER_LOGINS (the owner
 # logins, comma-separated), DOT_LOGIN (the dot's account) and LEDGER_REPO (the ledger
 # repository, perpetua-labs/NAME). Fail closed (tools/reconcile.py): without LEDGER_REPO
@@ -81,10 +81,11 @@ jobs:
           # STOP check (dot-wake and the ledger repository) runs in reconcile.py before any
           # write; the same token posts the edit wake on PR #1 and writes state/edit-wake.json.
           DOT_WAKE_TOKEN: ${{ github.token }}
-          # repository variables, never literals here (public repository)
-          OWNER_LOGINS: ${{ vars.OWNER_LOGINS }}
-          DOT_LOGIN: ${{ vars.DOT_LOGIN }}
-          LEDGER_REPO: ${{ vars.LEDGER_REPO }}
+          # repository secrets, never literals or variables here: the public log shows *** for
+          # secrets, a variable would print in clear (schedule and dispatch both get secrets)
+          OWNER_LOGINS: ${{ secrets.OWNER_LOGINS }}
+          DOT_LOGIN: ${{ secrets.DOT_LOGIN }}
+          LEDGER_REPO: ${{ secrets.LEDGER_REPO }}
         run: |
           set -euo pipefail
           if [ -z "$LIBRARY_TOKEN" ]; then

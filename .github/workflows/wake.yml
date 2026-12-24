@@ -22,8 +22,8 @@
 #
 # Not-Aus: while a STOP file exists in dot-wake or in the ledger repository (set by
 # kill-switch.yml in either repository), schedule and manual wakes post no comment and log
-# "stopped". The ledger repository is the repository variable LEDGER_REPO (perpetua-labs/NAME;
-# a variable, so this public repository never names it, and the log calls it "ledger
+# "stopped". The ledger repository is the repository secret LEDGER_REPO (perpetua-labs/NAME;
+# a secret, so this public repository never names it, and the log calls it "ledger
 # repository"); unset, it fails closed like an unreadable STOP. It is read with LIBRARY_TOKEN
 # (Contents read, same secret as reconcile.yml); a root listing of it proves read access
 # before a 404 counts as "no STOP" (otherwise fail closed, owner V6).
@@ -57,7 +57,6 @@ env:
   WAKE_PR: "1"
   WAKE_INTERVAL_MIN: "30"
   STATE_PATH: state/last-wake.json
-  LEDGER_REPO: ${{ vars.LEDGER_REPO }}
 
 jobs:
   wake:
@@ -73,6 +72,8 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       LIBRARY_TOKEN: ${{ secrets.LIBRARY_TOKEN }}
+      # a repository secret, so the log shows *** for it (a variable would print in clear)
+      LEDGER_REPO: ${{ secrets.LEDGER_REPO }}
       REPO: ${{ github.repository }}
       EVENT: ${{ github.event_name }}
     steps:
@@ -100,7 +101,7 @@ jobs:
           ledger="ledger repository"
           LEDGER_REPO="${LEDGER_REPO:-}"
           if ! [[ "$LEDGER_REPO" =~ ^perpetua-labs/[A-Za-z0-9._-]+$ ]] || [ "${LEDGER_REPO,,}" = "${REPO,,}" ]; then
-            unreadable="${unreadable:+$unreadable; }$ledger: repository variable LEDGER_REPO not set or not perpetua-labs/NAME"
+            unreadable="${unreadable:+$unreadable; }$ledger: repository secret LEDGER_REPO not set or not perpetua-labs/NAME"
           elif [ -z "$LIBRARY_TOKEN" ]; then
             unreadable="${unreadable:+$unreadable; }$ledger: LIBRARY_TOKEN not set"
           elif ! out=$(GH_TOKEN="$LIBRARY_TOKEN" gh api "repos/$LEDGER_REPO/contents?ref=main" 2>&1); then

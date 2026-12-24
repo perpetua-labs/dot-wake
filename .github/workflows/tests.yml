@@ -11,9 +11,11 @@
 # private ledger repository: under the same condition and with the same secret (Contents read
 # on it), it is checked out too and that test must run (PERPETUA_LEDGER_REQUIRED, no skip).
 # Without the secret it is skipped like the drift tests.
-# The two private repositories are the repository variables SPEC_REPO and LEDGER_REPO
-# (perpetua-labs/NAME), so this public repository never names them; on main with the secret
-# an unset variable fails the run before any checkout.
+# The two private repositories are the repository secrets SPEC_REPO and LEDGER_REPO
+# (perpetua-labs/NAME), so this public repository never names them and the log shows ***
+# for them (repository variables would print in clear); on main with the secret an unset
+# secret fails the run before any checkout. A pull request (also from a fork, which gets no
+# secrets) never reads them: DRIFT is true only on a push to main.
 name: tests
 
 on:
@@ -38,15 +40,15 @@ jobs:
         with:
           path: dot-wake
           persist-credentials: false
-      - name: Check repository variables (main only)
+      - name: Check repository secrets (main only)
         if: env.DRIFT == 'true'
         env:
-          SPEC_REPO: ${{ vars.SPEC_REPO }}
-          LEDGER_REPO: ${{ vars.LEDGER_REPO }}
+          SPEC_REPO: ${{ secrets.SPEC_REPO }}
+          LEDGER_REPO: ${{ secrets.LEDGER_REPO }}
         run: |
           for name in SPEC_REPO LEDGER_REPO; do
             if ! [[ "${!name}" =~ ^perpetua-labs/[A-Za-z0-9._-]+$ ]]; then
-              echo "repository variable $name not set or not perpetua-labs/NAME" >&2
+              echo "repository secret $name not set or not perpetua-labs/NAME" >&2
               exit 1
             fi
           done
@@ -54,7 +56,7 @@ jobs:
         if: env.DRIFT == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: ${{ vars.SPEC_REPO }}
+          repository: ${{ secrets.SPEC_REPO }}
           path: spec
           token: ${{ secrets.LIBRARY_TOKEN }}
           persist-credentials: false
@@ -62,7 +64,7 @@ jobs:
         if: env.DRIFT == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: ${{ vars.LEDGER_REPO }}
+          repository: ${{ secrets.LEDGER_REPO }}
           path: ledger
           token: ${{ secrets.LIBRARY_TOKEN }}
           persist-credentials: false

@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 # Owner role, the dot's account and the ledger repository in the fixtures: placeholders.
-# reconcile reads OWNER_LOGINS, DOT_LOGIN and LEDGER_REPO (repository variables in
+# reconcile reads OWNER_LOGINS, DOT_LOGIN and LEDGER_REPO (repository secrets in
 # reconcile.yml) at import time, so they are set before the import.
 OWNER = "owner-login"
 DOT = "dot-login"
@@ -3344,30 +3344,44 @@ class ParallelPassTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertNotIn(("events", 3), api.calls)
 
-    def test_workflows_take_accounts_and_private_repositories_from_variables_only(self):
+    def test_workflows_take_accounts_and_private_repositories_from_secrets_only(self):
         # This repository is public: the owner logins, the dot's account and the private
-        # repositories come from repository variables; a workflow sets them only as
-        # `NAME: ${{ vars.NAME }}`, never as a literal (item 23 Q63).
+        # repositories come from repository secrets; a workflow sets them only as
+        # `NAME: ${{ secrets.NAME }}`, never as a literal (item 23 Q63).
         flows = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".github", "workflows")
         names = sorted(n for n in os.listdir(flows) if n.endswith((".yml", ".yaml")))
         self.assertTrue(names)
         seen = {}
         for name in names:
             with open(os.path.join(flows, name), encoding="utf-8") as fh:
+                text = fh.read()
+            # variables print in clear in the public log; nothing writes the values out
+            self.assertNotIn("vars.", text, name)
+            for sink in ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "::notice", "::warning", "::error",
+                         "::debug", "::add-mask"):
+                self.assertNotIn(sink, text, name)
+            for line in text.splitlines():
+                checkout = re.match(r"\s*repository:\s*(.*?)\s*$", line)
+                if checkout:  # the checkout log line then shows *** for a private repository
+                    self.assertRegex(checkout.group(1), r"^\$\{\{ secrets\.(SPEC_REPO|LEDGER_REPO) \}\}$",
+                                     (name, line))
+                self.assertIsNone(re.search(r"\becho\b.*\$\{?(OWNER_LOGINS|DOT_LOGIN|LEDGER_REPO|"
+                                            r"SPEC_REPO)\b", line), (name, line))
+            with open(os.path.join(flows, name), encoding="utf-8") as fh:
                 for line in fh:
                     m = re.match(r"\s*(OWNER_LOGINS|DOT_LOGIN|LEDGER_REPO|SPEC_REPO):\s*(.*?)\s*$",
                                  line)
                     if m:
-                        self.assertEqual(m.group(2), "${{ vars.%s }}" % m.group(1), (name, line))
+                        self.assertEqual(m.group(2), "${{ secrets.%s }}" % m.group(1), (name, line))
                         seen.setdefault(name, set()).add(m.group(1))
         self.assertEqual(seen.get("reconcile.yml"), {"OWNER_LOGINS", "DOT_LOGIN", "LEDGER_REPO"})
         self.assertEqual(seen.get("wake.yml"), {"LEDGER_REPO"})
         self.assertEqual(seen.get("tests.yml"), {"SPEC_REPO", "LEDGER_REPO"})
 
 
-class RepositoryVariableTests(unittest.TestCase):
+class RepositorySecretTests(unittest.TestCase):
     """Item 23 Q63: OWNER_LOGINS, DOT_LOGIN and LEDGER_REPO come from the environment only
-    (repository variables), and each one missing fails closed with one error line, never a
+    (repository secrets), and each one missing fails closed with one error line, never a
     silent green and never a destructive pass."""
 
     HERE = os.path.dirname(os.path.abspath(__file__))
@@ -3404,7 +3418,7 @@ class RepositoryVariableTests(unittest.TestCase):
                 code = reconcile.main([], out=lines.append, make_api=one_repo(api))
                 self.assertEqual((code, api.calls), (1, []))
                 self.assertEqual(len(lines), 1, lines)
-                self.assertTrue(lines[0].startswith("error: repository variable LEDGER_REPO "), lines)
+                self.assertTrue(lines[0].startswith("error: repository secret LEDGER_REPO "), lines)
                 self.assertTrue(lines[0].endswith(", cannot verify STOP, nothing reconciled"), lines)
 
     def test_missing_owner_logins_changes_no_label_and_writes_no_record(self):
@@ -3417,7 +3431,7 @@ class RepositoryVariableTests(unittest.TestCase):
             code = reconcile.main([], out=lines.append, make_api=one_repo(api))
         self.assertEqual(code, 1)
         self.assertEqual([c for c in api.calls if c[0] in ("add", "remove", "comment")], [])
-        self.assertIn("error: repository variable OWNER_LOGINS not set, no owner login known: no "
+        self.assertIn("error: repository secret OWNER_LOGINS not set, no owner login known: no "
                       "label changed, no pass record written", lines)
         self.assertTrue(any(line.startswith("wake: ") for line in lines), lines)  # the wake still runs
         self.assertIn("errors=1", lines[-1])
@@ -3430,7 +3444,7 @@ class RepositoryVariableTests(unittest.TestCase):
             _, errors = reconcile.run(api, out=lines.append, wake_api=wake, now=NOW)
         self.assertEqual(errors, 1)
         self.assertEqual([c for c in wake.calls if c[0] == "comment"], [])
-        self.assertIn("wake: error: repository variable DOT_LOGIN not set, no edit wake", lines)
+        self.assertIn("wake: error: repository secret DOT_LOGIN not set, no edit wake", lines)
         with mock.patch.object(reconcile, "DOT_LOGIN", ""):
             self.assertFalse(reconcile.lifted_by_agent(
                 issue(9, [], text=body(created_by="agent"), author=""), {"Created by": "agent"}))

@@ -149,15 +149,15 @@ class WakeStopTests(unittest.TestCase):
             self.assertIn("cannot verify STOP", out)
             self.assert_no_wake(calls)
 
-    def test_missing_or_bad_ledger_variable_fails_closed(self):
-        # item 23 Q63: the ledger repository is the repository variable LEDGER_REPO; unset,
+    def test_missing_or_bad_ledger_secret_fails_closed(self):
+        # item 23 Q63: the ledger repository is the repository secret LEDGER_REPO; unset,
         # malformed or naming dot-wake itself it is an unreadable STOP (no wake, red)
         for ledger in ("", "ledger-repo", "other-org/ledger-repo", "perpetua-labs/a b",
                        "Perpetua-Labs/Dot-Wake"):
             rc, out, calls = self.run_case("schedule", "404", "404", ledger=ledger)
             self.assertEqual(rc, 1, ledger)
             self.assertIn("cannot verify STOP", out)
-            self.assertIn("repository variable LEDGER_REPO not set or not perpetua-labs/NAME", out)
+            self.assertIn("repository secret LEDGER_REPO not set or not perpetua-labs/NAME", out)
             self.assert_no_wake(calls)
 
     def test_the_log_never_names_the_ledger_repository(self):

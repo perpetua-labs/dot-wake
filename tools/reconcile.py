@@ -31,7 +31,7 @@ repository; when either has STOP or cannot be read, it does nothing
 (cannot be read: exit code 1, a token permission is missing).
 An error on one issue is logged and the run continues; the exit code is 1 then.
 
-Accounts and the ledger repository come from the environment only (repository variables of
+Accounts and the ledger repository come from the environment only (repository secrets of
 dot-wake, passed by reconcile.yml), so this public file names no login and no private
 repository: OWNER_LOGINS (comma-separated owner logins), DOT_LOGIN (the dot's account) and
 LEDGER_REPO (the ledger repository, ORG/NAME). Fail closed: without LEDGER_REPO nothing runs
@@ -246,7 +246,7 @@ def created_by_agent(sections):
     return sections.get("Created by", "").strip().lower().startswith("agent")
 
 
-# The owner logins: the repository variable OWNER_LOGINS (comma-separated), passed by
+# The owner logins: the repository secret OWNER_LOGINS (comma-separated), passed by
 # reconcile.yml. No default, so this public file names no login. Empty or unset: no owner
 # is known, and run() changes no label (fail closed, no_owner_logins).
 OWNER_LOGINS = tuple(o.strip() for o in os.environ.get(
@@ -914,7 +914,7 @@ class GhApi(HttpApi):
 
 # Not-Aus (rule A1 of the central agent rules): STOP on main of either repository stops the
 # reconciler. The ledger repository (private, the run ledger and the second STOP) comes from
-# the repository variable LEDGER_REPO (ORG/NAME), passed by reconcile.yml, so this public file
+# the repository secret LEDGER_REPO (ORG/NAME), passed by reconcile.yml, so this public file
 # never names it; the public log calls it LEDGER_LABEL (repo_label) and its API errors read
 # <ledger> in place of its name (LEDGER_LOG_NAME, public_text). Empty, malformed or unset:
 # main() runs nothing, because STOP cannot be verified (ledger_problem).
@@ -942,13 +942,13 @@ def ledger_problem():
     """None when LEDGER_REPO names a usable ledger repository, else the reason (log text):
     unset, not of the form ORG/NAME, or this repository itself."""
     if not LEDGER_REPO:
-        return "repository variable LEDGER_REPO not set"
+        return "repository secret LEDGER_REPO not set"
     owner, sep, name = LEDGER_REPO.partition("/")
     if not sep or owner.lower() != ORG.lower() or not re.fullmatch(r"[A-Za-z0-9._-]+", name) \
             or name in (".", ".."):
-        return "repository variable LEDGER_REPO is not of the form %s/NAME" % ORG
+        return "repository secret LEDGER_REPO is not of the form %s/NAME" % ORG
     if LEDGER_REPO.lower() == STOP_REPOS[0].lower():
-        return "repository variable LEDGER_REPO names this repository"
+        return "repository secret LEDGER_REPO names this repository"
     return None
 
 
@@ -956,7 +956,7 @@ def no_owner_logins():
     """The log line when OWNER_LOGINS is empty or unset (fail closed), else None."""
     if OWNER_LOGINS:
         return None
-    return ("error: repository variable OWNER_LOGINS not set, no owner login known: no label "
+    return ("error: repository secret OWNER_LOGINS not set, no owner login known: no label "
             "changed, no pass record written")
 
 
@@ -1149,7 +1149,7 @@ WAKE_BODY = "wake"
 WAKE_DEBOUNCE = datetime.timedelta(minutes=5)
 WAKE_STATE_PATH = "state/last-wake.json"  # {"last_wake", "source", "count"}, written by wake.yml
 EDIT_WAKE_PATH = "state/edit-wake.json"  # {"edit_wake", "count"}, written by the reconciler
-# The dot's account: the repository variable DOT_LOGIN, passed by reconcile.yml (compared
+# The dot's account: the repository secret DOT_LOGIN, passed by reconcile.yml (compared
 # without case, is_dot). No default, so this public file names no login. Empty or unset: no
 # edit wake (wake_step raises, the run ends red): no change could be told apart from the dot's.
 DOT_LOGIN = os.environ.get("DOT_LOGIN", "").strip().lower()
@@ -1278,7 +1278,7 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
     error raises."""
     failed = [] if failed is None else failed
     if not DOT_LOGIN:  # fail closed: no change could be told apart from the dot's own
-        raise ValueError("repository variable DOT_LOGIN not set, no edit wake")
+        raise ValueError("repository secret DOT_LOGIN not set, no edit wake")
     now = now or datetime.datetime.now(datetime.timezone.utc).strftime(ISO)
     if pairs is None:
         target = Target(api, "")
