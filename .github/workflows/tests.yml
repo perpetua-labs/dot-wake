@@ -1,16 +1,21 @@
 # Unit tests of tools/ (reconcile.py, and the wake.yml Not-Aus probe with a stubbed gh) on every push and pull request.
 # Public repository: runner minutes are free. The workflow token is read-only.
 #
-# Fixture drift (FixtureSyncTests) needs a checkout of the private library. Only on a
-# push to main, and only when the secret LIBRARY_TOKEN is set, library is checked out
-# with it (Contents read, docs/owner-setup.md in library; persist-credentials false,
+# Fixture drift (FixtureSyncTests) needs a checkout of the private work system spec. Only on
+# a push to main, and only when the secret LIBRARY_TOKEN is set, the spec is checked out
+# with it (Contents read, docs/owner-setup.md of the spec; persist-credentials false,
 # so later steps never see it) and the drift tests must run (no skip). Pull requests
 # and other branches get no secret: there the drift tests are skipped (known gap,
-# local runs with a sibling ../library checkout cover it).
+# local runs with PERPETUA_SPEC set to a spec checkout cover it).
 # The lease tolerance check (LedgerToleranceSyncTests, 13-audit-9 N4) needs a checkout of the
-# private state repository: under the same condition and with the same secret (Contents read
-# on state), state is checked out too and that test must run (PERPETUA_STATE_REQUIRED, no
-# skip). Without the secret it is skipped like the drift tests.
+# private ledger repository: under the same condition and with the same secret (Contents read
+# on it), it is checked out too and that test must run (PERPETUA_LEDGER_REQUIRED, no skip).
+# Without the secret it is skipped like the drift tests.
+# The two private repositories are the repository secrets SPEC_REPO and LEDGER_REPO
+# (perpetua-labs/NAME), so this public repository never names them and the log shows ***
+# for them (repository variables would print in clear); on main with the secret an unset
+# secret fails the run before any checkout. A pull request (also from a fork, which gets no
+# secrets) never reads them: DRIFT is true only on a push to main.
 name: tests
 
 on:
@@ -35,26 +40,39 @@ jobs:
         with:
           path: dot-wake
           persist-credentials: false
-      - name: Checkout library (drift check, main only)
+      - name: Check repository secrets (main only)
+        if: env.DRIFT == 'true'
+        env:
+          SPEC_REPO: ${{ secrets.SPEC_REPO }}
+          LEDGER_REPO: ${{ secrets.LEDGER_REPO }}
+        run: |
+          for name in SPEC_REPO LEDGER_REPO; do
+            if ! [[ "${!name}" =~ ^perpetua-labs/[A-Za-z0-9._-]+$ ]]; then
+              echo "repository secret $name not set or not perpetua-labs/NAME" >&2
+              exit 1
+            fi
+          done
+      - name: Checkout the work system spec (drift check, main only)
         if: env.DRIFT == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: perpetua-labs/library
-          path: library
+          repository: ${{ secrets.SPEC_REPO }}
+          path: spec
           token: ${{ secrets.LIBRARY_TOKEN }}
           persist-credentials: false
-      - name: Checkout state (lease tolerance check, main only)
+      - name: Checkout the ledger repository (lease tolerance check, main only)
         if: env.DRIFT == 'true'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
-          repository: perpetua-labs/state
-          path: state
+          repository: ${{ secrets.LEDGER_REPO }}
+          path: ledger
           token: ${{ secrets.LIBRARY_TOKEN }}
           persist-credentials: false
       - name: Run tests
         working-directory: dot-wake
         run: |
           if [ "$DRIFT" = "true" ]; then
-            export PERPETUA_LIBRARY_REQUIRED=1 PERPETUA_STATE_REQUIRED=1
+            export PERPETUA_SPEC="$GITHUB_WORKSPACE/spec" PERPETUA_LEDGER="$GITHUB_WORKSPACE/ledger"
+            export PERPETUA_SPEC_REQUIRED=1 PERPETUA_LEDGER_REQUIRED=1
           fi
           python3 -m unittest discover -s tools -v

@@ -51,7 +51,7 @@ jobs:
                 echo "already stopped (no-op)"
                 exit 0
               fi
-              text="stopped $(date -u +%Y-%m-%dT%H:%M:%SZ) by $GITHUB_ACTOR"
+              text="stopped $(date -u +%Y-%m-%dT%H:%M:%SZ)"
               jq -n --arg m "kill-switch: stop" --arg c "$(printf '%s\n' "$text" | base64 -w0)" \
                 '{message: $m, content: $c}' \
                 | gh api -X PUT "repos/$REPO/contents/$path" --input - >/dev/null
@@ -65,7 +65,7 @@ jobs:
               jq -n --arg m "kill-switch: resume" --arg s "$sha" \
                 '{message: $m, sha: $s}' \
                 | gh api -X DELETE "repos/$REPO/contents/$path" --input - >/dev/null
-              echo "STOP removed by $GITHUB_ACTOR"
+              echo "STOP removed"
               ;;
             *)
               echo "unknown action: $ACTION" >&2

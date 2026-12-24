@@ -1,5 +1,5 @@
 # Label reconciler for the work queue in every issue repository of perpetua-labs (item 21;
-# spec: library docs/work-system.md). The repositories are read from the org list at runtime
+# spec: docs/work-system.md of the work system spec). The repositories are read from the org list at runtime
 # (Issues on, not archived), never named here. Runs here because this repository is public:
 # runner minutes are free.
 #
@@ -10,15 +10,23 @@
 #
 # Logs are public: tools/reconcile.py prints issue keys and label names only. A repository
 # that is not public by the org list is printed as repo-<id> (README, Issue repositories).
-# Not-Aus: while STOP exists on main of dot-wake or state the reconciler does nothing;
-# if state cannot be read it logs "cannot verify STOP", does nothing and ends red
-# (the secret is set but lacks a permission: a setup fault, never a silent green).
+# Not-Aus: while STOP exists on main of dot-wake or of the ledger repository the reconciler
+# does nothing; if the ledger repository cannot be read it logs "cannot verify STOP", does
+# nothing and ends red (the secret is set but lacks a permission: a setup fault, never a
+# silent green).
+#
+# Repository secrets (Settings, Secrets and variables, Actions, Secrets), so that this
+# public repository names no login and no private repository: OWNER_LOGINS (the owner
+# logins, comma-separated), DOT_LOGIN (the dot's account) and LEDGER_REPO (the ledger
+# repository, perpetua-labs/NAME). Fail closed (tools/reconcile.py): without LEDGER_REPO
+# nothing runs, without OWNER_LOGINS no label changes and no pass record, without DOT_LOGIN
+# no edit wake; each logs an error line and ends red.
 #
 # Edit wake: after the labels, an open go issue with a body edit or label change after the
 # newest wake (last-wake file of dot-wake, the reconciler's own edit-wake file, newest comment
 # on PR #1 or newest ledger run) by a known account other than the dot's gets one wake comment
 # there (at most one per run, none while PR #1 had a comment in the last 5 minutes, none under
-# STOP, none while the ledger lock in state is held and not stale; changes by the dot's account
+# STOP, none while the ledger lock is held and not stale; changes by the dot's account
 # or by an unknown actor never wake), written with the workflow token. After the comment its
 # time is written to state/edit-wake.json on main of this repository (not in a dry run).
 #
@@ -29,7 +37,7 @@
 # record). A commit or branch made with the workflow token starts no workflow, so the push to
 # reconcile-pass does not start tests.yml.
 #
-# Trigger: the dot dispatches this workflow at the start of every run (library
+# Trigger: the dot dispatches this workflow at the start of every run (work system spec,
 # docs/work-system.md); the schedule is only a fallback (GitHub may delay or skip it).
 name: reconcile
 
@@ -70,9 +78,14 @@ jobs:
           REPO: ${{ github.repository }}
           LIBRARY_TOKEN: ${{ secrets.LIBRARY_TOKEN }}
           DRY_RUN: ${{ inputs.dry_run }}
-          # STOP check (dot-wake and state) runs in reconcile.py before any write;
-          # the same token posts the edit wake on PR #1 and writes state/edit-wake.json.
+          # STOP check (dot-wake and the ledger repository) runs in reconcile.py before any
+          # write; the same token posts the edit wake on PR #1 and writes state/edit-wake.json.
           DOT_WAKE_TOKEN: ${{ github.token }}
+          # repository secrets, never literals or variables here: the public log shows *** for
+          # secrets, a variable would print in clear (schedule and dispatch both get secrets)
+          OWNER_LOGINS: ${{ secrets.OWNER_LOGINS }}
+          DOT_LOGIN: ${{ secrets.DOT_LOGIN }}
+          LEDGER_REPO: ${{ secrets.LEDGER_REPO }}
         run: |
           set -euo pipefail
           if [ -z "$LIBRARY_TOKEN" ]; then

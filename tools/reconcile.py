@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Label reconciler for the work queue in every issue repository of perpetua-labs.
 
-Enforces the label invariants of the work system (library docs/work-system.md)
-on the open issues of every issue repository of the org (item 21: every repository with
-Issues on that is not archived, the same set as command repo-list of the state README) and
-fixes what it can. Standard library only.
+Enforces the label invariants of the work system (docs/work-system.md of the work system
+spec) on the open issues of every issue repository of the org (item 21: every repository with
+Issues on that is not archived, the same set as command repo-list of the ledger repository's
+README) and fixes what it can. Standard library only.
 
 The logs of this repository are public: output contains issue keys, label names and counts
 only, never titles, bodies or comments. An issue key names the repository only when the org
@@ -15,7 +15,7 @@ only (log_name, Target).
 After the labels it wakes the dot at most once (comment `wake` on dot-wake PR #1) when an
 open `go` issue got a body edit or label change after the newest wake (owner Q50 part 2;
 wake_step). The reference is the newest of the last wake file, the newest comment on PR #1
-and the start of the newest ledger run. The ledger lock in perpetua-labs/state must not be
+and the start of the newest ledger run. The ledger lock in the ledger repository must not be
 held, and the change must come from another account than the dot's. Unknown actor: no wake.
 
 At the end of a full pass over every issue repository of the org without any error (not in a
@@ -26,10 +26,18 @@ that carries the label parallel, whether an owner login set it (record_pass; ite
 Dot's money and publication approval; item 22 A2c, the owner's parallel label). STOP is checked
 again right before that write.
 
-Before any write it checks STOP on main of perpetua-labs/dot-wake and
-perpetua-labs/state; when either has STOP or cannot be read, it does nothing
+Before any write it checks STOP on main of perpetua-labs/dot-wake and of the ledger
+repository; when either has STOP or cannot be read, it does nothing
 (cannot be read: exit code 1, a token permission is missing).
 An error on one issue is logged and the run continues; the exit code is 1 then.
+
+Accounts and the ledger repository come from the environment only (repository secrets of
+dot-wake, passed by reconcile.yml), so this public file names no login and no private
+repository: OWNER_LOGINS (comma-separated owner logins), DOT_LOGIN (the dot's account) and
+LEDGER_REPO (the ledger repository, ORG/NAME). Fail closed: without LEDGER_REPO nothing runs
+(STOP cannot be verified); without OWNER_LOGINS no label is changed and no pass record is
+written (no owner, so no owner approval and no go); without DOT_LOGIN there is no edit wake.
+Each case logs one error line and ends the run red, never silent.
 
 Usage:
   reconcile.py [--dry-run] [--gh] [--org ORG] [--repo NAME ...]
@@ -56,7 +64,7 @@ STATUS = ["clarify", "go", "blocked", "done", "verified", "archived", "parked/ho
 TYPES = ["bug", "feature", "optimization", "chore", "question"]
 PRIORITIES = ["critical", "high"]
 
-# Section headings that make an issue "formatted" (issue form library
+# Section headings that make an issue "formatted" (issue form of the work system spec,
 # .github/ISSUE_TEMPLATE/item.yml). Parent, Model and effort (wish) (old issues: Model tier),
 # ui and clarify_owner are optional.
 REQUIRED_SECTIONS = [
@@ -86,8 +94,8 @@ RAW_COMMENT = (
 # public, and the spec repository is private (21-coldread-47 M1).
 # Posted once per issue (the second marker prevents repeats) when an agent issue is held
 # because of its Owner gate field: an empty or invalid value (V20). The comment changes
-# updated_at, so the dot re-evaluates the issue on its next run and fixes the field (library
-# docs/work-system.md, Owner gate field).
+# updated_at, so the dot re-evaluates the issue on its next run and fixes the field (work
+# system spec, docs/work-system.md, Owner gate field).
 GATE_MARKER = "<!-- reconciler:owner-gate -->"
 GATE_COMMENT = (
     "Reconciler: the Owner gate field of this agent issue is {problem}, so it is not "
@@ -169,7 +177,7 @@ def parse_sections(body):
     return dict(pairs)
 
 
-# Form sections (library .github/ISSUE_TEMPLATE/item.yml); only these names are logged.
+# Form sections (issue form of the work system spec); only these names are logged.
 FORM_SECTIONS = REQUIRED_SECTIONS + ["Parent", "Model and effort (wish)", "Model tier", "ui",
                                      "clarify_owner"]
 # Position of each form section in the form; the old name Model tier holds the place of
@@ -238,10 +246,11 @@ def created_by_agent(sections):
     return sections.get("Created by", "").strip().lower().startswith("agent")
 
 
-# Default: the owner login. Moving it to a repository variable needs an owner step
-# (credo item 16), so the default stays for now.
+# The owner logins: the repository secret OWNER_LOGINS (comma-separated), passed by
+# reconcile.yml. No default, so this public file names no login. Empty or unset: no owner
+# is known, and run() changes no label (fail closed, no_owner_logins).
 OWNER_LOGINS = tuple(o.strip() for o in os.environ.get(
-    "OWNER_LOGINS", "Marcel-Bich").split(",") if o.strip())
+    "OWNER_LOGINS", "").split(",") if o.strip())
 
 
 def is_owner(login, owners=OWNER_LOGINS):
@@ -266,10 +275,15 @@ def lifted_by_agent(issue, sections):
     opens agent issues under (README, Gate rules). The same body from any other author
     (an outsider, no author) is not lifted (21-coldread-47 M2)."""
     author = (issue.get("user") or {}).get("login")
-    return created_by_agent(sections) and (is_owner(author) or author == DOT_LOGIN)
+    return created_by_agent(sections) and (is_owner(author) or is_dot(author))
 
 
-# Owner gates (core AGENTS.md A6). pilot is accepted after the build (done ->
+def is_dot(login):
+    """The dot's account (DOT_LOGIN, compared without case); nobody while DOT_LOGIN is empty."""
+    return bool(login) and bool(DOT_LOGIN) and login.lower() == DOT_LOGIN
+
+
+# Owner gates (rule A6 of the central agent rules). pilot is accepted after the build (done ->
 # verified), so a pilot issue may be built. money and publication wait for the owner.
 # An invalid or empty value is reported and handled like money (fail-safe:
 # never lifted to go); an agent issue gets one GATE_COMMENT so the dot fixes it.
@@ -487,7 +501,7 @@ def plan_issue(issue, events_fn, comments_fn=lambda: [], edits_fn=lambda: []):
                          "-> clarify")
         else:
             # owner issue in the form without status (the form sets none): clarify
-            # once, so the dot judges the owner's text for GO (state README step 6 b)
+            # once, so the dot judges the owner's text for GO (ledger README, step 6 b)
             target = "clarify"
             notes.append("formatted owner issue without status -> clarify (GO judgement)")
     elif current == "clarify" and agent and not waiting:
@@ -727,7 +741,7 @@ class HttpApi:
         return self._paged("repos/%s/issues?state=open&per_page=100" % self.repo)
 
     def org_repos(self, org):
-        """The org repository list, the same read as command repo-list of the state README
+        """The org repository list, the same read as command repo-list of the ledger README
         (one request per 100 repositories)."""
         return self._paged("orgs/%s/repos?type=all&per_page=100" % org)
 
@@ -898,9 +912,52 @@ class GhApi(HttpApi):
 # ---------------------------------------------------------------- run
 
 
-# Not-Aus (core AGENTS.md A1): STOP on main of either repository stops the reconciler.
-STOP_REPOS = ("perpetua-labs/dot-wake", "perpetua-labs/state")
+# Not-Aus (rule A1 of the central agent rules): STOP on main of either repository stops the
+# reconciler. The ledger repository (private, the run ledger and the second STOP) comes from
+# the repository secret LEDGER_REPO (ORG/NAME), passed by reconcile.yml, so this public file
+# never names it; the public log calls it LEDGER_LABEL (repo_label) and its API errors read
+# <ledger> in place of its name (LEDGER_LOG_NAME, public_text). Empty, malformed or unset:
+# main() runs nothing, because STOP cannot be verified (ledger_problem).
+LEDGER_REPO = os.environ.get("LEDGER_REPO", "").strip()
+LEDGER_LABEL = "the ledger repository"
+LEDGER_LOG_NAME = "ledger"
+STOP_REPOS = ("perpetua-labs/dot-wake", LEDGER_REPO)
 ERRORS = (ApiError, ValueError, OSError, http.client.HTTPException)
+
+
+def repo_label(repo):
+    """The name of a STOP repository in the public log: the ledger repository by its role."""
+    return LEDGER_LABEL if LEDGER_REPO and repo.lower() == LEDGER_REPO.lower() else repo
+
+
+def public_text(text):
+    """text with the ledger repository's full name replaced by <ledger> (any case): a last
+    guard for error texts that did not come through a redacting api."""
+    if not LEDGER_REPO:
+        return text
+    return re.sub(re.escape(LEDGER_REPO), "<%s>" % LEDGER_LOG_NAME, text, flags=re.IGNORECASE)
+
+
+def ledger_problem():
+    """None when LEDGER_REPO names a usable ledger repository, else the reason (log text):
+    unset, not of the form ORG/NAME, or this repository itself."""
+    if not LEDGER_REPO:
+        return "repository secret LEDGER_REPO not set"
+    owner, sep, name = LEDGER_REPO.partition("/")
+    if not sep or owner.lower() != ORG.lower() or not re.fullmatch(r"[A-Za-z0-9._-]+", name) \
+            or name in (".", ".."):
+        return "repository secret LEDGER_REPO is not of the form %s/NAME" % ORG
+    if LEDGER_REPO.lower() == STOP_REPOS[0].lower():
+        return "repository secret LEDGER_REPO names this repository"
+    return None
+
+
+def no_owner_logins():
+    """The log line when OWNER_LOGINS is empty or unset (fail closed), else None."""
+    if OWNER_LOGINS:
+        return None
+    return ("error: repository secret OWNER_LOGINS not set, no owner login known: no label "
+            "changed, no pass record written")
 
 
 def stop_check(sources, out=print, after="nothing reconciled"):
@@ -916,10 +973,11 @@ def stop_check(sources, out=print, after="nothing reconciled"):
         try:
             names = api.root_names(repo)
         except ERRORS as exc:
-            out("error: cannot verify STOP in %s (%s), %s" % (repo, exc, after))
+            out("error: cannot verify STOP in %s (%s), %s"
+                % (repo_label(repo), public_text(str(exc)), after))
             return "unverified"
         if "STOP" in names:
-            out("stopped: STOP file present in %s, %s" % (repo, after))
+            out("stopped: STOP file present in %s, %s" % (repo_label(repo), after))
             return "stop"
     return "ok"
 
@@ -979,7 +1037,7 @@ def _repo_id(entry):
 
 
 def discover(reader, org, only, repo_api, out):
-    """The issue repositories of org, as command repo-list of the state README: every entry
+    """The issue repositories of org, as command repo-list of the ledger README: every entry
     of the org list with has_issues true and archived false (one list read). only: names
     from --repo (NAME or ORG/NAME, any case); empty means all. repo_api(full name, log name)
     makes the api of one repository. Returns (targets, errors). A failed list read raises
@@ -1091,11 +1149,13 @@ WAKE_BODY = "wake"
 WAKE_DEBOUNCE = datetime.timedelta(minutes=5)
 WAKE_STATE_PATH = "state/last-wake.json"  # {"last_wake", "source", "count"}, written by wake.yml
 EDIT_WAKE_PATH = "state/edit-wake.json"  # {"edit_wake", "count"}, written by the reconciler
-DOT_LOGIN = "perpetua-git"
-LEDGER_REPO = "perpetua-labs/state"
+# The dot's account: the repository secret DOT_LOGIN, passed by reconcile.yml (compared
+# without case, is_dot). No default, so this public file names no login. Empty or unset: no
+# edit wake (wake_step raises, the run ends red): no change could be told apart from the dot's.
+DOT_LOGIN = os.environ.get("DOT_LOGIN", "").strip().lower()
 ORG = "perpetua-labs"  # the issue repositories are discovered in this org at runtime
-LEDGER_PATH = ".credo/process/state.json"  # "lock": null when free (state README)
-LEDGER_LEASE_TOLERANCE = datetime.timedelta(minutes=2)  # LEASE_TOLERANCE in state tools/ledger.py
+LEDGER_PATH = ".credo/process/state.json"  # "lock": null when free (ledger README)
+LEDGER_LEASE_TOLERANCE = datetime.timedelta(minutes=2)  # LEASE_TOLERANCE of the ledger's tools/ledger.py
 ISO = "%Y-%m-%dT%H:%M:%SZ"
 
 
@@ -1119,8 +1179,9 @@ def edited_go(pairs):
 
 
 def read_ledger(api):
-    """state.json of perpetua-labs/state, the run ledger. Read with the library token
-    (Contents read on state, the same right as the STOP check)."""
+    """state.json of the ledger repository (LEDGER_REPO), the run ledger. Read with
+    LIBRARY_TOKEN (Contents read on the ledger repository, the same right as the STOP
+    check)."""
     data = json.loads(api.file_text(LEDGER_REPO, LEDGER_PATH))
     if not isinstance(data, dict) or "lock" not in data:
         raise ValueError("ledger without lock field")
@@ -1211,11 +1272,13 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
     """At most one wake comment on PR #1 per run (STOP was checked before). Returns True
     when a wake is posted (or planned in a dry run). issues: the open issues read through api
     (one repository, bare `#<N>`); pairs: [(Target, issue)] of every issue repository instead
-    (item 21). reader reads the ledger in state (default api); wake_api reads and writes
+    (item 21). reader reads the ledger (default api); wake_api reads and writes
     dot-wake. failed: a list that gets the key of every candidate whose change read failed
     (logged, then the next candidate runs; run() counts them as errors). Every other read
     error raises."""
     failed = [] if failed is None else failed
+    if not DOT_LOGIN:  # fail closed: no change could be told apart from the dot's own
+        raise ValueError("repository secret DOT_LOGIN not set, no edit wake")
     now = now or datetime.datetime.now(datetime.timezone.utc).strftime(ISO)
     if pairs is None:
         target = Target(api, "")
@@ -1263,7 +1326,7 @@ def wake_step(api, wake_api, issues, dry_run, out, now=None, pairs=None, reader=
                  if _utc(when) > _utc(reference)]  # comments, close, title: not in the list
         if not since:
             continue
-        other = any(login is not None and login != WINDOW_FULL and login.lower() != DOT_LOGIN
+        other = any(login is not None and login != WINDOW_FULL and not is_dot(login)
                     for login in since)
         if other or WINDOW_FULL in since:
             if other:
@@ -1464,6 +1527,13 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
     errors = prior_errors
     # item 22 A2c: only a pass that may write the record reads the events of parallel issues
     parallel = {} if write_pass and not dry_run and pass_api is not None else None
+    # fail closed without owner logins: every issue would count as an agent issue and every
+    # owner go would be removed, so no issue is reconciled (the edit wake still runs, it needs
+    # no owner) and the error keeps the pass record out
+    no_owner = no_owner_logins()
+    if no_owner:
+        errors += 1
+        out(no_owner)
     for target in targets:
         try:
             issues = [i for i in target.api.open_issues() if "pull_request" not in i]
@@ -1475,6 +1545,8 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
             continue
         for issue in sorted(issues, key=lambda i: i["number"]):
             pairs.append((target, issue))
+            if no_owner:
+                continue
             key = target.key(issue["number"])
             cache = {}
             try:
@@ -1498,7 +1570,7 @@ def run(api, dry_run=False, out=print, wake_api=None, now=None, targets=None, re
                       failed=failed)
         except ERRORS as exc:
             errors += 1
-            out("wake: error: %s" % exc)
+            out("wake: error: %s" % public_text(str(exc)))
         errors += len(failed)  # a failed change read of the wake is a read error too
     if record is not None:
         record["started_at"] = started_at
@@ -1536,13 +1608,17 @@ def main(argv=None, out=print, make_api=None, clock=None, environ=None):
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--gh", action="store_true")
     args = parser.parse_args(argv)
+    problem = ledger_problem()
+    if problem:  # no ledger repository: STOP cannot be verified (fail closed, red)
+        out("error: %s, cannot verify STOP, nothing reconciled" % problem)
+        return 1
     if make_api is not None:  # tests: (reader, dot-wake api, repo_api(full name, log name))
         apis = make_api()
         reader, wake_api, repo_api = apis[:3]
         pass_api = apis[3] if len(apis) > 3 else wake_api
         sources = [(repo, wake_api) for repo in STOP_REPOS]
     elif args.gh:
-        reader = GhApi(LEDGER_REPO)
+        reader = GhApi(LEDGER_REPO, LEDGER_LOG_NAME)
         sources = [(repo, reader) for repo in STOP_REPOS]
         wake_api = GhApi(WAKE_REPO)
         pass_api = None  # the gh login is no workflow token: no pass record
@@ -1556,8 +1632,9 @@ def main(argv=None, out=print, make_api=None, clock=None, environ=None):
                 "(see docs/owner-setup.md of the work system spec)")
             return 0
         # LIBRARY_TOKEN: the org list, the issues of every issue repository and the ledger
-        # (Contents read on state; without it: cannot verify STOP, do nothing).
-        reader = HttpApi(LEDGER_REPO, secret)
+        # (Contents read on the ledger repository; without it: cannot verify STOP, do
+        # nothing). Its errors read <ledger> in place of its name (public log).
+        reader = HttpApi(LEDGER_REPO, secret, LEDGER_LOG_NAME)
         # dot-wake is read with the workflow token
         workflow_token = environ.get("DOT_WAKE_TOKEN", "")
         own = HttpApi(STOP_REPOS[0], workflow_token or secret)
@@ -1595,7 +1672,7 @@ def main(argv=None, out=print, make_api=None, clock=None, environ=None):
                         clock=clock, write_pass=full and blocker is None, pass_api=pass_api,
                         started=started, stop_sources=sources)
     except ERRORS as exc:
-        out("error: %s" % exc)
+        out("error: %s" % public_text(str(exc)))
         return 1
     # Violations are reported in the log, not fatal: a red run would only add noise.
     # Write errors are: the run turns red after all issues were tried.
