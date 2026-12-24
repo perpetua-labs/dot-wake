@@ -256,6 +256,113 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(s["Parent"], "")
 
 
+def formatted(text):
+    return reconcile.is_formatted(reconcile.parse_sections(text))
+
+
+class FormShapeTests(unittest.TestCase):
+    """13-audit-2 F8: only the form as GitHub renders it counts. The headings stand as "### <label>" at line start,
+    in the form's order, each once, outside fenced code blocks; free text that merely holds every heading is raw."""
+
+    def test_genuine_form_body_is_formatted_with_its_values(self):
+        sections = reconcile.parse_sections(body(type_="bug", priority="high"))
+        self.assertTrue(reconcile.is_formatted(sections))
+        self.assertEqual((sections["Type"], sections["Priority"], sections["Owner gate"]), ("bug", "high", "none"))
+        for name in ("merge_audit_issue.md", "merge_audit_direct_issue.md", "docs_watch_issue.md"):
+            self.assertTrue(formatted(fixture(name)), name)
+
+    def test_full_form_with_optional_fields_is_formatted(self):
+        fields = [("Requirement (verbatim)", "x"), ("Success Criteria (= DoD)", "- [ ]"), ("Created by", "agent"),
+                  ("Parent", "none"), ("Type", "chore"), ("Priority", "normal"), ("Target repo", "repo-a"),
+                  ("Model and effort (wish)", "_No response_"), ("Owner gate", "none"), ("ui", "false"),
+                  ("clarify_owner", "agent"), ("Implemented", "- (not started)"), ("Verify", "- tests: pending"),
+                  ("History", "- created")]
+        text = "\n\n".join("### %s\n\n%s" % pair for pair in fields)
+        self.assertTrue(formatted(text))
+        self.assertEqual(list(reconcile.parse_sections(text)), [name for name, _ in fields])
+        self.assertEqual(reconcile.parse_sections(text)["Model and effort (wish)"], "")
+
+    def test_headings_out_of_order_are_raw(self):
+        swapped = body().replace("### Type\n", "### TMP\n").replace("### Priority\n", "### Type\n") \
+            .replace("### TMP\n", "### Priority\n")
+        self.assertFalse(formatted(swapped))
+        self.assertEqual(reconcile.parse_sections(swapped), {})
+        # free text that lists every heading, History first
+        names = list(reconcile.REQUIRED_SECTIONS)
+        text = "notes\n\n" + "\n\n".join("### %s\n\nwhatever" % n for n in names[-1:] + names[:-1])
+        self.assertFalse(formatted(text))
+
+    def test_duplicated_headings_are_raw(self):
+        for name in reconcile.FORM_SECTIONS:
+            with self.subTest(name=name):
+                twice = body() + "\n\n### %s\n\nx" % name
+                self.assertFalse(formatted(twice))
+        both_model_names = body().replace("### Owner gate\n", "### Model tier\n\nold\n\n### Owner gate\n")
+        self.assertFalse(formatted(both_model_names))
+        free = "\n\n".join("### %s\n\nx" % n for n in reconcile.REQUIRED_SECTIONS * 2)
+        self.assertFalse(formatted(free))
+
+    def test_headings_inside_a_fence_do_not_count(self):
+        for fence in ("```", "~~~", "````"):
+            with self.subTest(fence=fence):
+                self.assertFalse(formatted("%s\n%s\n%s\n" % (fence, body(), fence)))
+                self.assertFalse(formatted("%smd\n%s\n" % (fence, body())))  # unclosed: runs to the end
+        # a genuine body that quotes form headings in a code block of an answer: the quoted ones are text
+        quoted = "see this:\n\n```\n### Type\n\nchore\n### Priority\n```\n\nend"
+        sections = reconcile.parse_sections(body(type_="bug", **{"Requirement (verbatim)": quoted}))
+        self.assertTrue(reconcile.is_formatted(sections))
+        self.assertEqual((sections["Type"], sections["Requirement (verbatim)"]), ("bug", quoted))
+        # outside the fence again, the headings count; a fence closes only with its own character
+        self.assertTrue(formatted("```\n### Type\n```\n" + body()))
+        self.assertFalse(formatted("```\n~~~\n" + body()))
+
+    def test_only_headings_as_the_form_renders_them_count(self):
+        for old, new in (("### ", "## "), ("### ", "#### "), ("### ", " ### "), ("### ", "###  "),
+                         ("### ", "###\t"), ("### ", "> ### ")):
+            with self.subTest(heading=new):
+                self.assertFalse(formatted(body().replace(old, new)))
+        self.assertFalse(formatted(body().replace("### Type\n", "### Type of change\n")))
+        self.assertFalse(formatted(body().replace("### Type\n", "### type\n")))
+
+    def test_other_heading_lines_are_text_of_their_section(self):
+        answer = "intro\n## Details\n### Steps\n# Top\n### Type extra\nend"
+        sections = reconcile.parse_sections(body(**{"Requirement (verbatim)": answer}))
+        self.assertTrue(reconcile.is_formatted(sections))
+        self.assertEqual(sections["Requirement (verbatim)"], answer)
+        self.assertEqual(sorted(sections), sorted(reconcile.REQUIRED_SECTIONS + ["Parent",
+                                                                                 "Model and effort (wish)"]))
+
+    def test_crlf_trailing_blanks_and_empty_sections(self):
+        text = body().replace("### Owner gate\n", "### Owner gate \t\n").replace("\n", "\r\n")
+        sections = reconcile.parse_sections(text)
+        self.assertTrue(reconcile.is_formatted(sections))
+        self.assertEqual(sections["Owner gate"], "none")
+        empty = body().replace("### Implemented\n\n- (not started)", "### Implemented\n")
+        sections = reconcile.parse_sections(empty)
+        self.assertTrue(reconcile.is_formatted(sections))
+        self.assertEqual(sections["Implemented"], "")
+
+    def test_text_before_the_first_section_is_ignored(self):
+        sections = reconcile.parse_sections("note from the owner\n\n" + body())
+        self.assertTrue(reconcile.is_formatted(sections))
+        self.assertEqual(sections["Requirement (verbatim)"], "secret owner text")
+
+    def test_form_order_covers_every_form_section(self):
+        self.assertEqual(sorted(reconcile.FORM_RANK), sorted(reconcile.FORM_SECTIONS))
+        self.assertEqual(reconcile.FORM_RANK["Model tier"], reconcile.FORM_RANK["Model and effort (wish)"])
+        ordered = sorted(reconcile.REQUIRED_SECTIONS, key=reconcile.FORM_RANK.get)
+        self.assertEqual(ordered, reconcile.REQUIRED_SECTIONS)
+
+    def test_a_raw_issue_with_shuffled_headings_loses_its_status(self):
+        names = list(reconcile.REQUIRED_SECTIONS)
+        text = "\n\n".join("### %s\n\n%s" % (n, "agent" if n == "Created by" else "none")
+                           for n in names[1:] + names[:1])
+        actions, notes = reconcile.plan_issue(issue(57, ["go", "feature"], text=text), lambda: [])
+        self.assertEqual(actions, [("remove", "go"),
+                                   ("comment", reconcile.RAW_COMMENT.format(labels="go"))])
+        self.assertIn("raw", notes)
+
+
 class PlanTests(unittest.TestCase):
     def plan(self, iss, events=()):
         return reconcile.plan_issue(iss, lambda: list(events))
@@ -689,26 +796,34 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(actions, [("remove", s) for s in status if s != keep], status)
             self.assertTrue(any("precedence: " + keep in n for n in notes), status)
 
-    def test_duplicate_owner_gate_heading_is_invalid(self):
-        # 5-audit-6 m1: a second "Owner gate" heading (pasted text) makes the field
-        # invalid (money fail-safe), never the later value
+    def test_duplicate_owner_gate_heading_is_raw(self):
+        # 5-audit-6 m1, 13-audit-2 F8: a second "Owner gate" heading (pasted text) is no form
+        # body, so the issue is raw (never the later value, never a lift)
         text = body(created_by="agent", type_="feature", **{"Owner gate": "money"})
         text += "\n\n### Owner gate\n\nnone\n"
-        ask = ("comment", reconcile.GATE_COMMENT.format(problem="empty or invalid"))
+        self.assertIsNone(reconcile.owner_gate(reconcile.parse_sections(text),
+                                               reconcile.duplicate_sections(text)))
         actions, notes = self.plan(issue(55, ["clarify", "feature"], text=text,
                                          author="perpetua-git"))
-        self.assertEqual(actions, [ask])
-        self.assertIn("VIOLATION duplicate section: Owner gate", notes)
+        self.assertEqual(actions, [("remove", "clarify"),
+                                   ("comment", reconcile.RAW_COMMENT.format(labels="clarify"))])
+        self.assertIn("raw", notes)
 
-    def test_duplicate_section_first_wins_and_unknown_names_stay_out_of_logs(self):
+    def test_duplicate_section_is_raw_and_unknown_names_stay_out_of_logs(self):
         text = body(created_by="agent", type_="feature")
         text += ("\n\n### Created by\n\nowner\n\n### secret heading\n\nx"
                  "\n\n### secret heading\n\ny\n")
-        sections = reconcile.parse_sections(text)
-        self.assertEqual(sections["Created by"], "agent")
+        self.assertEqual(reconcile.parse_sections(text), {})
+        self.assertEqual(reconcile.duplicate_sections(text), ["Created by"])
         actions, notes = self.plan(issue(56, ["clarify", "feature"], text=text))
+        self.assertEqual(actions, [("remove", "clarify"),
+                                   ("comment", reconcile.RAW_COMMENT.format(labels="clarify"))])
+        self.assertFalse(any("secret" in n for n in notes))
+        # an unknown heading alone is text of its section: no duplicate, no name in the logs
+        text = body(created_by="agent") + "\n\n### secret heading\n\nx\n\n### secret heading\n\ny\n"
+        self.assertEqual(reconcile.duplicate_sections(text), [])
+        actions, notes = self.plan(issue(58, ["clarify", "feature"], text=text))
         self.assertEqual(actions, [("remove", "clarify"), ("add", "go")])
-        self.assertIn("VIOLATION duplicate section: Created by", notes)
         self.assertFalse(any("secret" in n for n in notes))
 
     def test_type_from_field(self):
