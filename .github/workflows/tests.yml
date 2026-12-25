@@ -1,4 +1,5 @@
-# Unit tests of tools/ (reconcile.py, and the wake.yml Not-Aus probe with a stubbed gh) on every push and pull request.
+# Unit tests of tools/ (reconcile.py, the wake.yml Not-Aus probe with a stubbed gh, and the identity
+# guard over the full history) on every push and pull request.
 # Public repository: runner minutes are free. The workflow token is read-only.
 #
 # Fixture drift (FixtureSyncTests) needs a checkout of the private work system spec. Only on
@@ -39,6 +40,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: dot-wake
+          fetch-depth: 0  # the identity guard scans the whole history
           persist-credentials: false
       - name: Check repository secrets (main only)
         if: env.DRIFT == 'true'
@@ -70,6 +72,11 @@ jobs:
           persist-credentials: false
       - name: Run tests
         working-directory: dot-wake
+        env:
+          # identity guard (tools/test_identity_guard.py): the forbidden patterns come only from
+          # this secret, never from the repository; required on push, skipped on fork PRs
+          IDENTITY_GUARD_PATTERNS: ${{ secrets.IDENTITY_GUARD_PATTERNS }}
+          IDENTITY_GUARD_REQUIRED: ${{ github.event_name == 'push' }}
         run: |
           if [ "$DRIFT" = "true" ]; then
             export PERPETUA_SPEC="$GITHUB_WORKSPACE/spec" PERPETUA_LEDGER="$GITHUB_WORKSPACE/ledger"
