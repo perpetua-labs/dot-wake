@@ -6,7 +6,7 @@ Finding at commit 0123456789abcdef0123456789abcdef01234567:
 
 ```
 doccheck: VIOLATION | start set 30002/30000 B | 24 docs | 15 rule IDs
-    7298 B  core/AGENTS.md
+    7298 B  repo-a/AGENTS.md
 - start set over 30000 B
 ```
 
